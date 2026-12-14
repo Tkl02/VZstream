@@ -1,0 +1,30 @@
+# Dependências, builds e artefatos de distribuição
+node_modules/
+dist/
+target/
+release/
+/src-tauri/
+*.log
+
+# Configuração local e credenciais
+.env
+.env.*
+!.env.example
+*.local
+.npmrc
+.netrc
+.git-credentials
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Arquivos do sistema e do ambiente de trabalho
+.DS_Store
+Thumbs.db
+Desktop.ini
+/.agents/
+/.codex/

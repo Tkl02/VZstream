@@ -1,0 +1,67 @@
+{
+  "name": "dstream",
+  "version": "0.2.2",
+  "description": "Compartilhamento direto de tela para Windows 11",
+  "author": "DStream",
+  "private": true,
+  "type": "module",
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "dev": "npm run build && electron .",
+    "dev:web": "vite",
+    "start": "electron .",
+    "check": "tsc --noEmit",
+    "build:capture": "cargo build --locked --release --manifest-path capture/Cargo.toml",
+    "build:signaling": "cargo build --locked --release --manifest-path signaling/Cargo.toml",
+    "build:ui": "tsc --noEmit && vite build",
+    "build": "npm run build:capture && npm run build:signaling && npm run build:ui",
+    "package:win": "npm run build && electron-builder --win nsis --x64 --publish never"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4",
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "lucide": "npm:lucide-static@^0.577.0",
+    "tailwindcss": "^4",
+    "typescript": "^6",
+    "vite": "^8"
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11"
+  },
+  "build": {
+    "appId": "app.dstream.desktop",
+    "publish": {
+      "provider": "github",
+      "owner": "Tkl02",
+      "repo": "VZstream"
+    },
+    "productName": "DStream",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "desktop/**/*.cjs",
+      "desktop/icon.ico",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "capture/target/release/dstream-capture.exe",
+        "to": "dstream-capture.exe"
+      },
+      {
+        "from": "signaling/target/release/dstream-signaling.exe",
+        "to": "dstream-signaling.exe"
+      }
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "desktop/icon.ico"
+    },
+    "nsis": {
+      "artifactName": "DStream-${version}-${arch}-setup.exe"
+    }
+  }
+}
