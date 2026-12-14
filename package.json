@@ -1,6 +1,6 @@
 {
   "name": "dstream",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Compartilhamento direto de tela para Windows 11",
   "author": "DStream",
   "private": true,
@@ -27,7 +27,8 @@
     "vite": "^8"
   },
   "dependencies": {
-    "electron-updater": "6.8.11"
+    "electron-updater": "6.8.11",
+    "ws": "8.23.2"
   },
   "build": {
     "appId": "app.dstream.desktop",

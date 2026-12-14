@@ -1,51 +1,85 @@
-use std::{collections::HashMap, env, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io::{self, Read, Write},
+    net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Router,
     extract::{
-        State, WebSocketUpgrade,
+        ConnectInfo, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, StatusCode, header::ORIGIN},
     response::{IntoResponse, Response},
     routing::get,
 };
+use axum_server::{
+    Handle,
+    tls_rustls::{RustlsAcceptor, RustlsConfig},
+};
 use rand::distr::{Alphanumeric, SampleString};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use socket2::{Domain, Protocol, Socket, Type};
+use subtle::ConstantTimeEq;
 use tokio::{
-    net::TcpListener,
-    sync::{Mutex, mpsc},
+    sync::{Mutex, Semaphore, mpsc},
     time::{self, Instant},
 };
 
 const VIEWER_LIMIT: usize = 10;
-const ROOM_LIMIT: usize = 64;
 const MAX_MESSAGE: usize = 64 * 1024;
+const SOCKET_LIMIT: u32 = 32;
+const FAILURES_PER_ADDRESS: u16 = 8;
+const TOTAL_FAILURES: u16 = 64;
+const ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
 type Outbox = mpsc::Sender<Value>;
 
+#[derive(Default)]
 struct Room {
-    host: Outbox,
+    host: Option<Outbox>,
     viewers: HashMap<String, Outbox>,
 }
 
-#[derive(Clone, Default)]
 struct Service {
-    rooms: Arc<Mutex<HashMap<String, Room>>>,
-    origins: Arc<Vec<String>>,
-    lifetime: Arc<Mutex<LocalLifetime>>,
+    code: String,
+    viewer_verifier: [u8; 32],
+    host_verifier: [u8; 32],
+    room: Mutex<Room>,
+    attempts: Mutex<Attempts>,
+    sockets: Arc<Semaphore>,
+    shutdown: Handle<SocketAddr>,
 }
 
-struct LocalLifetime {
-    closing: bool,
-    last_active: Instant,
+struct Attempts {
+    until: Instant,
+    total: u16,
+    addresses: HashMap<IpAddr, u16>,
 }
 
-impl Default for LocalLifetime {
-    fn default() -> Self {
+impl Attempts {
+    fn new(now: Instant) -> Self {
         Self {
-            closing: false,
-            last_active: Instant::now(),
+            until: now + ATTEMPT_WINDOW,
+            total: 0,
+            addresses: HashMap::new(),
         }
+    }
+
+    fn allowed(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if now >= self.until {
+            *self = Self::new(now);
+        }
+        self.total < TOTAL_FAILURES
+            && self.addresses.get(&ip).copied().unwrap_or(0) < FAILURES_PER_ADDRESS
+    }
+
+    fn record_failure(&mut self, ip: IpAddr) {
+        self.total += 1;
+        *self.addresses.entry(ip).or_default() += 1;
     }
 }
 
@@ -54,89 +88,103 @@ enum Participant {
     Viewer(String),
 }
 
+fn token() -> String {
+    let mut bytes = [0_u8; 16];
+    rand::fill(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn verifier(value: &str) -> [u8; 32] {
+    Sha256::digest(value.as_bytes()).into()
+}
+
+fn matches_token(value: &Value, expected: &[u8; 32]) -> bool {
+    value
+        .as_str()
+        .is_some_and(|value| value.len() == 32 && bool::from(verifier(value).ct_eq(expected)))
+}
+
+fn listen_ipv6() -> io::Result<TcpListener> {
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(false)?;
+    socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 8787)).into())?;
+    socket.listen(64)?;
+    Ok(socket.into())
+}
+
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
-    let managed = env::args().any(|arg| arg == "--managed-local");
-    let local_bind = "127.0.0.1:8787";
-    let default_origins = "http://127.0.0.1:1420,app://dstream";
-    let (bind, origins) = if managed {
-        (local_bind.into(), default_origins.into())
-    } else {
-        (
-            env::var("DSTREAM_BIND").unwrap_or_else(|_| local_bind.into()),
-            env::var("DSTREAM_ALLOWED_ORIGINS").unwrap_or_else(|_| default_origins.into()),
-        )
-    };
-    let service = Service {
-        origins: Arc::new(
-            origins
-                .split(',')
-                .map(|origin| origin.trim().to_owned())
-                .collect(),
-        ),
-        ..Service::default()
-    };
-    let listener = TcpListener::bind(&bind).await?;
-    println!("Sinalização do DStream em {}", listener.local_addr()?);
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/ws", get(upgrade))
-        .with_state(service.clone());
-    let server = axum::serve(listener, app);
-    if managed {
-        server
-            .with_graceful_shutdown(wait_until_idle(service))
-            .await
-    } else {
-        server.await
-    }
-}
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = listen_ipv6().or_else(|_| TcpListener::bind("0.0.0.0:8787"))?;
+    listener.set_nonblocking(true)?;
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["dstream.local".into()])?;
+    let fingerprint = hex::encode(Sha256::digest(cert.der().as_ref()));
+    let tls =
+        RustlsConfig::from_der(vec![cert.der().to_vec()], signing_key.serialize_der()).await?;
 
-async fn health(State(service): State<Service>) -> impl IntoResponse {
-    let mut lifetime = service.lifetime.lock().await;
-    let status = if lifetime.closing {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        lifetime.last_active = Instant::now();
-        StatusCode::OK
-    };
-    (status, [("x-dstream-signaling", "1")], "ok")
-}
+    let code = Alphanumeric.sample_string(&mut rand::rng(), 8);
+    let viewer_token = token();
+    let host_token = token();
+    let shutdown = Handle::new();
+    let service = Arc::new(Service {
+        code: code.clone(),
+        viewer_verifier: verifier(&viewer_token),
+        host_verifier: verifier(&host_token),
+        room: Mutex::new(Room::default()),
+        attempts: Mutex::new(Attempts::new(Instant::now())),
+        sockets: Arc::new(Semaphore::new(SOCKET_LIMIT as usize)),
+        shutdown: shutdown.clone(),
+    });
+    let sockets = service.sockets.clone();
+    let router = Router::new().route("/ws", get(upgrade)).with_state(service);
+    let acceptor = RustlsAcceptor::new(tls).handshake_timeout(Duration::from_secs(5));
+    let server = axum_server::from_tcp(listener)?
+        .acceptor(acceptor)
+        .handle(shutdown);
 
-async fn wait_until_idle(service: Service) {
-    let mut ticker = time::interval(Duration::from_secs(2));
-    loop {
-        ticker.tick().await;
-        let rooms = service.rooms.lock().await;
-        let mut lifetime = service.lifetime.lock().await;
-        if !rooms.is_empty() {
-            lifetime.last_active = Instant::now();
-        } else if lifetime.last_active.elapsed() >= Duration::from_secs(60) {
-            // Keep admission and the decision to stop synchronized across desktop instances.
-            lifetime.closing = true;
-            return;
-        }
-    }
+    // The Electron process owns this pipe. Its closure ends the listener even after a crash.
+    std::thread::spawn(|| {
+        let _ = io::stdin().read(&mut [0]);
+        std::process::exit(0);
+    });
+    println!(
+        "{}",
+        json!({
+            "code": code, "token": viewer_token, "hostToken": host_token, "fingerprint": fingerprint
+        })
+    );
+    io::stdout().flush()?;
+    server
+        .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+        .await?;
+    // Upgraded WebSockets can still be delivering the end-of-stream signal.
+    let _ = time::timeout(Duration::from_secs(2), sockets.acquire_many(SOCKET_LIMIT)).await;
+    Ok(())
 }
 
 async fn upgrade(
-    State(service): State<Service>,
+    State(service): State<Arc<Service>>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let origin = headers.get(ORIGIN).and_then(|value| value.to_str().ok());
-    if !origin.is_some_and(|value| service.origins.iter().any(|allowed| allowed == value)) {
+    if headers.contains_key(ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-
+    let Ok(permit) = service.sockets.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     ws.max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| handle(socket, service))
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            handle(socket, service, address.ip().to_canonical()).await;
+        })
 }
 
-async fn handle(mut socket: WebSocket, service: Service) {
+async fn handle(mut socket: WebSocket, service: Arc<Service>, ip: IpAddr) {
     let Ok(Some(Ok(Message::Text(first)))) =
-        time::timeout(Duration::from_secs(8), socket.recv()).await
+        time::timeout(Duration::from_secs(5), socket.recv()).await
     else {
         return;
     };
@@ -144,8 +192,8 @@ async fn handle(mut socket: WebSocket, service: Service) {
         return;
     };
     let (outbox, mut inbox) = mpsc::channel(96);
-    let (code, participant) = match admit(&service, &first, outbox).await {
-        Ok(connected) => connected,
+    let participant = match admit(&service, ip, &first, outbox).await {
+        Ok(participant) => participant,
         Err(code) => {
             let _ = send(&mut socket, json!({ "type": "error", "code": code })).await;
             return;
@@ -159,7 +207,7 @@ async fn handle(mut socket: WebSocket, service: Service) {
             inbound = socket.recv() => match inbound {
                 Some(Ok(Message::Text(message))) => {
                     if let Ok(message) = serde_json::from_str::<Value>(&message) {
-                        forward(&service, &code, &participant, &message).await;
+                        forward(&service, &participant, &message).await;
                     }
                 }
                 Some(Ok(Message::Pong(_))) => last_pong = Instant::now(),
@@ -178,7 +226,7 @@ async fn handle(mut socket: WebSocket, service: Service) {
             }
         }
     }
-    leave(&service, &code, participant).await;
+    leave(&service, participant).await;
 }
 
 async fn send(socket: &mut WebSocket, message: Value) -> bool {
@@ -191,67 +239,76 @@ async fn send(socket: &mut WebSocket, message: Value) -> bool {
 
 async fn admit(
     service: &Service,
+    ip: IpAddr,
     first: &Value,
     outbox: Outbox,
-) -> Result<(String, Participant), &'static str> {
-    let mut rooms = service.rooms.lock().await;
-    if service.lifetime.lock().await.closing {
-        return Err("busy");
-    }
-    match first["type"].as_str() {
-        Some("host") => {
-            if rooms.len() >= ROOM_LIMIT {
-                return Err("busy");
-            }
-            let code = loop {
-                let candidate = Alphanumeric.sample_string(&mut rand::rng(), 16);
-                if !rooms.contains_key(&candidate) {
-                    break candidate;
-                }
-            };
-            outbox
-                .try_send(json!({ "type": "ready", "code": &code }))
-                .map_err(|_| "busy")?;
-            rooms.insert(
-                code.clone(),
-                Room {
-                    host: outbox,
-                    viewers: HashMap::new(),
-                },
-            );
-            Ok((code, Participant::Host))
+) -> Result<Participant, &'static str> {
+    // The host uses a separate credential and its local connection cannot be locked out by viewers.
+    if first["type"] == "host"
+        && ip.is_loopback()
+        && matches_token(&first["token"], &service.host_verifier)
+    {
+        let mut room = service.room.lock().await;
+        if room.host.is_some() {
+            return Err("busy");
         }
-        Some("join") => {
-            let code = first["code"]
-                .as_str()
-                .filter(|code| {
-                    code.len() == 16 && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                })
-                .ok_or("invalid")?;
-            let room = rooms.get_mut(code).ok_or("invalid")?;
-            if room.viewers.len() >= VIEWER_LIMIT {
-                return Err("full");
-            }
-            let id = loop {
-                let candidate = Alphanumeric.sample_string(&mut rand::rng(), 16);
-                if !room.viewers.contains_key(&candidate) {
-                    break candidate;
-                }
-            };
-            outbox
-                .try_send(json!({ "type": "ready", "code": code }))
-                .map_err(|_| "busy")?;
-            room.host
-                .try_send(json!({ "type": "viewer", "peer": &id }))
-                .map_err(|_| "busy")?;
-            room.viewers.insert(id.clone(), outbox);
-            Ok((code.to_owned(), Participant::Viewer(id)))
-        }
-        _ => Err("invalid"),
+        outbox
+            .try_send(json!({ "type": "ready", "code": service.code }))
+            .map_err(|_| "busy")?;
+        room.host = Some(outbox);
+        return Ok(Participant::Host);
     }
+
+    {
+        let mut attempts = service.attempts.lock().await;
+        if !attempts.allowed(ip, Instant::now()) {
+            return Err("limited");
+        }
+        let valid_token = matches_token(&first["token"], &service.viewer_verifier);
+        if first["type"] != "join" || first["code"] != service.code || !valid_token {
+            attempts.record_failure(ip);
+            return Err("invalid");
+        }
+    }
+
+    let mut room = service.room.lock().await;
+    let host = room.host.as_ref().ok_or("invalid")?;
+    if room.viewers.len() >= VIEWER_LIMIT {
+        return Err("full");
+    }
+    let id = loop {
+        let candidate = Alphanumeric.sample_string(&mut rand::rng(), 16);
+        if !room.viewers.contains_key(&candidate) {
+            break candidate;
+        }
+    };
+    outbox
+        .try_send(json!({ "type": "ready", "code": service.code }))
+        .map_err(|_| "busy")?;
+    host.try_send(json!({ "type": "viewer", "peer": &id }))
+        .map_err(|_| "busy")?;
+    room.viewers.insert(id.clone(), outbox);
+    Ok(Participant::Viewer(id))
 }
 
-async fn forward(service: &Service, code: &str, participant: &Participant, message: &Value) {
+fn is_direct_udp_candidate(candidate: &str) -> bool {
+    let mut fields = candidate.split_ascii_whitespace();
+    let Some(foundation) = fields.next() else {
+        return false;
+    };
+    let Some(protocol) = fields.nth(1) else {
+        return false;
+    };
+    let Some(marker) = fields.nth(3) else {
+        return false;
+    };
+    foundation.starts_with("candidate:")
+        && protocol.eq_ignore_ascii_case("udp")
+        && marker == "typ"
+        && matches!(fields.next(), Some("host" | "srflx" | "prflx"))
+}
+
+async fn forward(service: &Service, participant: &Participant, message: &Value) {
     let Some(kind) = message["type"].as_str() else {
         return;
     };
@@ -259,16 +316,22 @@ async fn forward(service: &Service, code: &str, participant: &Participant, messa
     let valid = match kind {
         "ice" => data["candidate"]
             .as_str()
-            .is_some_and(|candidate| !candidate.is_empty() && !candidate.contains(" typ relay ")),
-        "offer" | "answer" => data["type"].as_str() == Some(kind) && data["sdp"].is_string(),
+            .is_some_and(is_direct_udp_candidate),
+        "offer" | "answer" => {
+            data["type"].as_str() == Some(kind)
+                && data["sdp"].as_str().is_some_and(|sdp| {
+                    sdp.lines().all(|line| {
+                        !line.starts_with("a=candidate:") || is_direct_udp_candidate(&line[2..])
+                    })
+                })
+        }
         _ => false,
     };
     if !valid {
         return;
     }
 
-    let rooms = service.rooms.lock().await;
-    let Some(room) = rooms.get(code) else { return };
+    let room = service.room.lock().await;
     match participant {
         Participant::Host if kind != "answer" => {
             if let Some(viewer) = message["peer"].as_str().and_then(|id| room.viewers.get(id)) {
@@ -276,29 +339,75 @@ async fn forward(service: &Service, code: &str, participant: &Participant, messa
             }
         }
         Participant::Viewer(id) if kind != "offer" => {
-            let _ = room
-                .host
-                .try_send(json!({ "type": kind, "peer": id, "data": data }));
+            if let Some(host) = &room.host {
+                let _ = host.try_send(json!({ "type": kind, "peer": id, "data": data }));
+            }
         }
         _ => {}
     }
 }
 
-async fn leave(service: &Service, code: &str, participant: Participant) {
-    let mut rooms = service.rooms.lock().await;
+async fn leave(service: &Service, participant: Participant) {
+    let mut room = service.room.lock().await;
     match participant {
         Participant::Host => {
-            if let Some(room) = rooms.remove(code) {
-                for viewer in room.viewers.values() {
-                    let _ = viewer.try_send(json!({ "type": "ended" }));
-                }
+            room.host = None;
+            for viewer in room.viewers.drain().map(|(_, viewer)| viewer) {
+                let _ = viewer.try_send(json!({ "type": "ended" }));
             }
+            service
+                .shutdown
+                .graceful_shutdown(Some(Duration::from_secs(2)));
         }
         Participant::Viewer(peer) => {
-            if let Some(room) = rooms.get_mut(code) {
-                room.viewers.remove(&peer);
-                let _ = room.host.try_send(json!({ "type": "left", "peer": peer }));
+            room.viewers.remove(&peer);
+            if let Some(host) = &room.host {
+                let _ = host.try_send(json!({ "type": "left", "peer": peer }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_direct_udp_candidates() {
+        assert!(is_direct_udp_candidate(
+            "candidate:1 1 UDP 123 127.0.0.1 50000 typ host"
+        ));
+        assert!(is_direct_udp_candidate(
+            "candidate:1 1 udp 123 192.0.2.1 50000 typ srflx"
+        ));
+        assert!(is_direct_udp_candidate(
+            "candidate:1 1 udp 123 192.0.2.1 50000 typ prflx"
+        ));
+        assert!(!is_direct_udp_candidate(
+            "candidate:1 1 tcp 123 127.0.0.1 9 typ host tcptype active"
+        ));
+        assert!(!is_direct_udp_candidate(
+            "candidate:1 1 udp 123 192.0.2.1 50000 typ relay"
+        ));
+        assert!(!is_direct_udp_candidate("candidate:1 1 UDP"));
+    }
+
+    #[test]
+    fn limits_guesses_per_address_and_across_addresses() {
+        let now = Instant::now();
+        let mut attempts = Attempts::new(now);
+        let other = IpAddr::from([127, 0, 0, 2]);
+        for _ in 0..FAILURES_PER_ADDRESS {
+            assert!(attempts.allowed(IpAddr::from([127, 0, 0, 1]), now));
+            attempts.record_failure(IpAddr::from([127, 0, 0, 1]));
+        }
+        assert!(!attempts.allowed(IpAddr::from([127, 0, 0, 1]), now));
+        for n in FAILURES_PER_ADDRESS..TOTAL_FAILURES {
+            let ip = IpAddr::from([127, 0, 1, n as u8]);
+            assert!(attempts.allowed(ip, now));
+            attempts.record_failure(ip);
+        }
+        assert!(!attempts.allowed(other, now));
+        assert!(attempts.allowed(other, now + ATTEMPT_WINDOW));
     }
 }

@@ -10,6 +10,11 @@ contextBridge.exposeInMainWorld("dstreamCapture", {
   stop: (request) => ipcRenderer.invoke("capture:stop", request),
 });
 
+ipcRenderer.on("signaling:port", (event, message) => {
+  window.postMessage({ type: "dstream-signaling-port", request: message.request }, window.location.origin, event.ports);
+});
+
 contextBridge.exposeInMainWorld("dstreamSignaling", {
-  ensureLocal: () => ipcRenderer.invoke("signaling:ensure-local"),
+  open: (request, mode, value) => ipcRenderer.invoke("signaling:open", request, mode, value),
+  close: request => ipcRenderer.invoke("signaling:close", request),
 });

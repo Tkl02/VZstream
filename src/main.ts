@@ -14,7 +14,7 @@ import signal from "lucide/icons/signal.svg?raw";
 import chevron from "lucide/icons/chevron-right.svg?raw";
 import users from "lucide/icons/users.svg?raw";
 import hash from "lucide/icons/hash.svg?raw";
-import { DirectRoom, bitrate, initialProfile, prepareSignaling, type Profile } from "./stream";
+import { DirectRoom, bitrate, initialProfile, type Profile } from "./stream";
 import { selectSource, startCapture, type AudioStatus, type NativeSession } from "./capture";
 import { fitViewerVideo } from "./video-layout";
 
@@ -76,16 +76,15 @@ function home(message = "") {
     <section class="home-card">
       <div class="card-intro"><div class="glyph">${logIn}</div><div>
         <h1>Entrar em uma sala</h1>
-        <p>Digite o código enviado por quem está transmitindo.</p>
+        <p>Cole o convite enviado por quem está transmitindo.</p>
       </div></div>
       <form id="join-form" class="card-control">
         <div class="join-row">
-          <label class="code-field">${hash}<span class="sr-only">Código da sala</span>
-            <input id="join-code" placeholder="Cole o código" autocomplete="off" spellcheck="false" maxlength="16" pattern="[A-Za-z0-9]{16}" title="Use 16 letras ou números" required aria-describedby="code-help" />
+          <label class="code-field">${hash}<span class="sr-only">Convite</span>
+            <input id="join-code" placeholder="Cole o convite" autocomplete="off" spellcheck="false" maxlength="300" required />
           </label>
           <button class="btn secondary" type="submit">Entrar ${arrow}</button>
         </div>
-        <small id="code-help">Código de 16 caracteres</small>
       </form>
     </section>
     <section class="home-card">
@@ -93,29 +92,39 @@ function home(message = "") {
         <h2>Iniciar uma transmissão</h2>
         <p>Escolha um monitor ou janela e envie o código aos seus amigos.</p>
       </div></div>
-      <div class="card-control"><button class="btn primary full" id="start" type="button">Transmitir tela ${arrow}</button></div>
+      <div class="card-control">
+        <button class="btn primary full" id="start" type="button">Transmitir tela ${arrow}</button>
+        <details class="network-options">
+          <summary>Endereço do convite</summary>
+          <label class="code-field"><span class="sr-only">IP ou IP e porta externa</span>
+            <input id="host-address" placeholder="IP ou IP:porta externa" autocomplete="off" spellcheck="false" maxlength="64" aria-describedby="host-help" />
+          </label>
+          <small id="host-help">Em branco, o DStream detecta o IP público e inclui a rede local no convite.</small>
+        </details>
+      </div>
     </section>
     <p class="notice" id="home-message" role="status"></p>
-  `, "Só entra na sala quem tem o código.", "Disponível", true);
+  `, "Só entra na sala quem tem o convite.", "Disponível", true);
   setText("home-message", message);
   el("join-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    void join(el<HTMLInputElement>("join-code").value.trim());
+    const invite = el<HTMLInputElement>("join-code").value.trim();
+    if (!invite) return;
+    cleanup();
+    watch(invite);
   });
   el("start").onclick = () => void start();
 }
 
 async function start() {
   const generation = ++attempt;
+  const address = el<HTMLInputElement>("host-address").value.trim();
   const button = el<HTMLButtonElement>("start");
   button.disabled = true;
   setText("home-message", "");
   try {
     const selected = await selectSource();
     if (!selected || generation !== attempt) return;
-    setText("home-message", "Preparando a sinalização…");
-    await prepareSignaling();
-    if (generation !== attempt) return;
     setText("home-message", "Abrindo a fonte de vídeo…");
     audioStatus = "starting";
     audioDescription = selected.kind === "monitor" ? "Som do PC sem Discord" : "Som do aplicativo";
@@ -131,7 +140,7 @@ async function start() {
       return;
     }
     capture = session;
-    present(session.stream, selected.name);
+    present(session.stream, selected.name, address);
   } catch (error) {
     if (generation === attempt) home(error instanceof Error ? error.message : "A captura falhou.");
   } finally {
@@ -139,7 +148,8 @@ async function start() {
   }
 }
 
-function present(source: MediaStream, sourceName: string) {
+function present(source: MediaStream, sourceName: string, address: string) {
+  let invite = "";
   current = initialProfile;
   auto = true;
   startedAt = Date.now();
@@ -147,8 +157,8 @@ function present(source: MediaStream, sourceName: string) {
     <div class="view-heading">
       <div><h1>Estúdio de transmissão</h1><p>Acompanhe a prévia e ajuste a qualidade durante a live.</p></div>
       <div class="room-code">
-        <div><span>Código da sala</span><strong id="room-code">Aguardando</strong></div>
-        <button class="btn secondary" id="copy" type="button" disabled>${copy} Copiar código</button>
+        <div><span>Código da sala</span><strong id="room-code">Aguardando</strong><span id="invite-scope" hidden>Convite da rede local</span></div>
+        <button class="btn secondary" id="copy" type="button" disabled>${copy} Copiar convite</button>
       </div>
     </div>
     <div class="studio-grid">
@@ -200,7 +210,7 @@ function present(source: MediaStream, sourceName: string) {
           <button id="apply-profile" class="btn primary" type="submit">Aplicar qualidade</button>
         </div>
       </form>
-    </dialog>`, "O código continua válido até você encerrar a transmissão.", "Criando sala");
+    </dialog>`, "O convite expira quando você encerra a transmissão.", "Criando sala");
 
   const preview = el<HTMLVideoElement>("media");
   preview.onresize = () => {
@@ -211,10 +221,11 @@ function present(source: MediaStream, sourceName: string) {
   el("end").onclick = () => home("Transmissão encerrada.");
   el("copy").onclick = async () => {
     try {
-      await navigator.clipboard.writeText(el("room-code").textContent || "");
-      if (document.getElementById("studio-message")) setText("studio-message", "Código copiado.");
+      if (!invite) return;
+      await navigator.clipboard.writeText(invite);
+      if (document.getElementById("studio-message")) setText("studio-message", "Convite copiado.");
     } catch {
-      if (document.getElementById("studio-message")) setText("studio-message", "Selecione o código e copie manualmente.");
+      if (document.getElementById("studio-message")) setText("studio-message", "Não foi possível copiar o convite. Tente novamente.");
     }
   };
   bindQualityPicker();
@@ -225,11 +236,13 @@ function present(source: MediaStream, sourceName: string) {
     syncStudioAudio();
   };
   syncStudioAudio();
-  room = new DirectRoom(source, "", {
-    ready: (code) => {
+  room = new DirectRoom(source, address, {
+    ready: (code, shareable, localOnly) => {
+      invite = shareable ?? "";
       setText("status", "Ao vivo");
       setText("room-code", code);
-      el<HTMLButtonElement>("copy").disabled = false;
+      el("invite-scope").hidden = !localOnly;
+      el<HTMLButtonElement>("copy").disabled = !invite;
     },
     error: home,
     count: (count) => {
@@ -356,26 +369,11 @@ async function changeProfile(profile: Profile, automatic = auto) {
   }
 }
 
-async function join(code: string) {
-  const generation = ++attempt;
-  const button = el<HTMLFormElement>("join-form").querySelector<HTMLButtonElement>("button")!;
-  button.disabled = true;
-  setText("home-message", "Preparando a sinalização…");
-  try {
-    await prepareSignaling();
-    if (generation === attempt) watch(code);
-  } catch (error) {
-    if (generation === attempt) home(error instanceof Error ? error.message : "A sinalização falhou.");
-  } finally {
-    button.disabled = false;
-  }
-}
-
-function watch(code: string) {
+function watch(invite: string) {
   layout("Modo espectador", `
     <div class="view-heading">
       <div><h1>Assistir à transmissão</h1><p>Tela compartilhada pelo anfitrião.</p></div>
-      <div class="watch-actions"><span class="room-tag">${hash}<span id="watch-code"></span></span>
+      <div class="watch-actions"><span class="room-tag">${hash}<span id="watch-code">Aguardando</span></span>
         <button class="btn secondary" id="leave" type="button">${back} Sair da sala</button>
       </div>
     </div>
@@ -397,7 +395,6 @@ function watch(code: string) {
       <p id="player-message" class="notice player-message" role="status"></p>
     </section>`, "A reprodução começa no ponto atual da live.", "Conectando");
 
-  setText("watch-code", code);
   el("leave").onclick = () => home();
   const video = el<HTMLVideoElement>("media");
   stopVideoLayout = fitViewerVideo(video);
@@ -427,7 +424,7 @@ function watch(code: string) {
   video.onresize = () => {
     if (video.videoWidth) setText("incoming", `${video.videoWidth} × ${video.videoHeight}`);
   };
-  room = new DirectRoom(null, code, {
+  room = new DirectRoom(null, invite, {
     ready: (joined) => {
       setText("watch-code", joined);
       setText("waiting-message", "Sala encontrada. Estabelecendo a conexão direta…");

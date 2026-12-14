@@ -9,26 +9,20 @@ type Signal =
   | { type: "ice"; peer?: string; data: RTCIceCandidateInit }
   | { type: "ended" };
 
-const localSignalUrl = "ws://127.0.0.1:8787/ws";
-const signalUrl = import.meta.env.VITE_DSTREAM_SIGNAL_URL?.trim() || localSignalUrl;
-
 declare global {
   interface Window {
-    dstreamSignaling?: { ensureLocal(): Promise<void> };
+    dstreamSignaling?: {
+      open(request: string, mode: "host" | "viewer", value: string): Promise<void>;
+      close(request: string): Promise<void>;
+    };
   }
 }
 
-export async function prepareSignaling() {
-  if (signalUrl !== localSignalUrl) return;
-  await window.dstreamSignaling?.ensureLocal().catch((error: Error) => {
-    throw new Error(error.message.replace(/^Error invoking remote method '[^']+': Error: /, ""));
-  });
-}
-const stunUrl = import.meta.env.VITE_DSTREAM_STUN_URL?.trim();
-const rtcConfig: RTCConfiguration = { iceServers: stunUrl?.startsWith("stun:") ? [{ urls: stunUrl }] : [] };
+const stunUrl = import.meta.env.VITE_DSTREAM_STUN_URL?.trim() || "stun:stun.cloudflare.com:3478";
 
 const signalErrors: Record<string, string> = {
-  invalid: "Código inválido ou transmissão encerrada.",
+  invalid: "Convite inválido ou transmissão encerrada.",
+  limited: "Muitas tentativas de acesso. Aguarde um minuto e tente novamente.",
   full: "A sala atingiu o limite de 10 espectadores.",
   busy: "O serviço de sinalização está ocupado. Tente novamente.",
 };
@@ -39,7 +33,7 @@ export function bitrate(profile: Profile) {
 }
 
 interface RoomCallbacks {
-  ready: (code: string) => void;
+  ready: (code: string, invite?: string, localOnly?: boolean) => void;
   error: (message: string) => void;
   count?: (count: number) => void;
   stream?: (stream: MediaStream) => void;
@@ -50,10 +44,27 @@ type Peer = {
   connection: RTCPeerConnection;
   pendingIce: RTCIceCandidateInit[];
   timeout: number;
+  udpReady: boolean;
+  media?: MediaStream;
+  stopWatching?: () => void;
 };
 
-const directCandidate = (candidate: RTCIceCandidateInit) =>
-  !!candidate.candidate && !/\btyp relay(?:\s|$)/.test(candidate.candidate);
+function isDirectUdpCandidate(candidate: string) {
+  return /^candidate:\S+\s+\d+\s+udp\s+\d+\s+\S+\s+\d+\s+typ\s+(host|srflx|prflx)(?:\s|$)/i.test(candidate);
+}
+
+function udpDescription({ type, sdp }: RTCSessionDescriptionInit): RTCSessionDescriptionInit {
+  return {
+    type,
+    sdp: sdp?.split(/\r?\n/)
+      .filter(line => !line.startsWith("a=candidate:") || isDirectUdpCandidate(line.slice(2)))
+      .join("\r\n"),
+  };
+}
+
+function isDirectUdpEndpoint(candidate: RTCIceCandidate) {
+  return candidate.protocol === "udp" && (candidate.type === "host" || candidate.type === "srflx" || candidate.type === "prflx");
+}
 
 function preferScreenCodec(transceiver: RTCRtpTransceiver) {
   const codecs = RTCRtpReceiver.getCapabilities("video")?.codecs;
@@ -65,36 +76,62 @@ function preferScreenCodec(transceiver: RTCRtpTransceiver) {
 }
 
 export class DirectRoom {
-  private socket: WebSocket;
+  private transport?: MessagePort;
+  private bridge = window.dstreamSignaling;
+  private request = crypto.randomUUID();
+  private invite?: string;
+  private localOnly = false;
+  private iceServers: RTCIceServer[] = [];
   private peers = new Map<string, Peer>();
   private closed = false;
   private deadline: number;
   private messageQueue = Promise.resolve();
   private profile = initialProfile;
 
-  constructor(private source: MediaStream | null, code: string, private callbacks: RoomCallbacks) {
-    this.socket = new WebSocket(signalUrl);
-    this.deadline = window.setTimeout(() => this.fail("O serviço de sinalização não respondeu."), 8000);
-    this.socket.onopen = () => this.send(source ? { type: "host" } : { type: "join", code });
-    this.socket.onerror = () => this.fail(signalUrl === localSignalUrl
-      ? "O serviço local de sinalização ficou indisponível. Tente novamente."
-      : "Não foi possível conectar à sinalização configurada. Verifique o servidor e a conexão.");
-    this.socket.onclose = () => this.fail("A conexão com o serviço de sinalização foi encerrada.");
-    this.socket.onmessage = (event) => {
+  constructor(private source: MediaStream | null, value: string, private callbacks: RoomCallbacks) {
+    this.deadline = window.setTimeout(() => this.fail("A sinalização não respondeu. Confira o endereço e a porta."), 12000);
+    if (!this.bridge) {
+      queueMicrotask(() => this.fail("Abra o aplicativo desktop para usar um convite."));
+      return;
+    }
+    window.addEventListener("message", this.attach);
+    void this.bridge.open(this.request, source ? "host" : "viewer", value).catch((error: Error) => {
+      this.fail(error.message.replace(/^Error invoking remote method '[^']+': Error: /, ""));
+    });
+  }
+
+  private attach = (event: MessageEvent) => {
+    if (event.source !== window || event.origin !== location.origin ||
+        event.data?.type !== "dstream-signaling-port" || event.data.request !== this.request || !event.ports[0]) {
+      return;
+    }
+    window.removeEventListener("message", this.attach);
+    this.transport = event.ports[0];
+    this.transport.onmessageerror = () => this.fail("A comunicação com a sinalização foi interrompida.");
+    this.transport.onmessage = ({ data }) => {
       this.messageQueue = this.messageQueue.then(async () => {
-        if (!this.closed && typeof event.data === "string") {
-          await this.receive(JSON.parse(event.data) as Signal);
+        if (this.closed) return;
+        if (typeof data === "string") {
+          await this.receive(JSON.parse(data) as Signal);
+        } else if (data?.type === "failure") {
+          this.fail(data.message);
+        } else if (data?.type === "setup") {
+          this.invite = data.invite;
+          this.localOnly = !data.internet;
+          if (data.internet && stunUrl.startsWith("stun:")) this.iceServers = [{ urls: stunUrl }];
         }
       }).catch(() => this.fail("Não foi possível negociar a conexão."));
     };
-  }
+  };
 
   close() {
     if (this.closed) return;
     this.closed = true;
     window.clearTimeout(this.deadline);
     for (const id of this.peers.keys()) this.remove(id);
-    this.socket.close();
+    window.removeEventListener("message", this.attach);
+    this.transport?.close();
+    void this.bridge?.close(this.request).catch(() => undefined);
   }
 
   private fail(message: string) {
@@ -104,7 +141,7 @@ export class DirectRoom {
   }
 
   private send(message: object) {
-    if (this.socket.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message));
+    this.transport?.postMessage(JSON.stringify(message));
   }
 
   private remove(id: string) {
@@ -112,6 +149,7 @@ export class DirectRoom {
     if (!peer) return;
     this.peers.delete(id);
     window.clearTimeout(peer.timeout);
+    peer.stopWatching?.();
     peer.connection.onconnectionstatechange = null;
     peer.connection.onicecandidate = null;
     peer.connection.ontrack = null;
@@ -120,43 +158,74 @@ export class DirectRoom {
   }
 
   private updateCount() {
-    const connected = [...this.peers.values()].filter((peer) => peer.connection.connectionState === "connected");
+    const connected = [...this.peers.values()].filter((peer) => peer.udpReady);
     this.callbacks.count?.(connected.length);
   }
 
   private createPeer(id: string) {
-    const connection = new RTCPeerConnection(rtcConfig);
+    const connection = new RTCPeerConnection({ iceServers: this.iceServers });
     const directFailure = () => this.source
       ? this.remove(id)
-      : this.fail("Não foi possível conectar diretamente ao PC de quem transmite.");
+      : this.fail("Não foi possível receber a transmissão por UDP direto. Verifique se a rede permite esse tipo de conexão.");
     const peer: Peer = {
       connection,
       pendingIce: [],
       timeout: window.setTimeout(directFailure, 16000),
+      udpReady: false,
     };
     this.peers.set(id, peer);
 
+    const transports = new Set<RTCIceTransport>();
+    const verifyUdp = () => {
+      if (connection.connectionState !== "connected" || this.peers.get(id) !== peer) return;
+      for (const { sender, receiver } of connection.getTransceivers()) {
+        const ice = (sender.transport ?? receiver.transport)?.iceTransport;
+        if (!ice || transports.has(ice)) continue;
+        ice.addEventListener("selectedcandidatepairchange", verifyUdp);
+        transports.add(ice);
+      }
+
+      const pairs = [...transports].map(ice => ice.getSelectedCandidatePair());
+      if (pairs.some(pair => pair && (!isDirectUdpEndpoint(pair.local) || !isDirectUdpEndpoint(pair.remote)))) {
+        directFailure();
+        return;
+      }
+      if (!pairs.length || pairs.some(pair => !pair) || peer.udpReady) return;
+      peer.udpReady = true;
+      window.clearTimeout(peer.timeout);
+      if (!this.source) {
+        this.callbacks.connected?.();
+        if (peer.media) this.callbacks.stream?.(peer.media);
+      }
+      this.updateCount();
+    };
+    peer.stopWatching = () => {
+      for (const ice of transports) ice.removeEventListener("selectedcandidatepairchange", verifyUdp);
+    };
     connection.onicecandidate = ({ candidate }) => {
-      if (candidate && directCandidate(candidate)) this.send({ type: "ice", peer: id, data: candidate.toJSON() });
+      if (candidate && isDirectUdpCandidate(candidate.candidate)) {
+        this.send({ type: "ice", peer: id, data: candidate.toJSON() });
+      }
     };
     connection.onconnectionstatechange = () => {
       switch (connection.connectionState) {
         case "connected":
-          window.clearTimeout(peer.timeout);
-          if (!this.source) this.callbacks.connected?.();
+          verifyUdp();
           break;
         case "failed":
           directFailure();
           break;
         case "disconnected":
+          peer.udpReady = false;
+          this.updateCount();
           window.clearTimeout(peer.timeout);
           peer.timeout = window.setTimeout(directFailure, 10000);
           break;
       }
-      this.updateCount();
     };
     connection.ontrack = ({ track, streams }) => {
-      this.callbacks.stream?.(streams[0] || new MediaStream([track]));
+      peer.media = streams[0] || new MediaStream([track]);
+      if (peer.udpReady) this.callbacks.stream?.(peer.media);
     };
     return peer;
   }
@@ -165,7 +234,7 @@ export class DirectRoom {
     if (signal.type === "ready") {
       window.clearTimeout(this.deadline);
       if (!this.source) this.createPeer("");
-      this.callbacks.ready(signal.code);
+      this.callbacks.ready(signal.code, this.invite, this.localOnly);
       return;
     }
     if (signal.type === "error") return this.fail(signalErrors[signal.code] || "Erro de sinalização.");
@@ -186,7 +255,9 @@ export class DirectRoom {
           }
         }
         await connection.setLocalDescription(await connection.createOffer());
-        this.send({ type: "offer", peer: id, data: connection.localDescription });
+        if (connection.localDescription) {
+          this.send({ type: "offer", peer: id, data: udpDescription(connection.localDescription) });
+        }
       } catch {
         this.remove(id);
       }
@@ -196,12 +267,12 @@ export class DirectRoom {
     if (!peer) return;
     const { connection } = peer;
     try {
-      if (signal.type === "ice" && directCandidate(signal.data)) {
+      if (signal.type === "ice" && isDirectUdpCandidate(signal.data.candidate ?? "")) {
         if (connection.remoteDescription) await connection.addIceCandidate(signal.data);
         else if (peer.pendingIce.length < 128) peer.pendingIce.push(signal.data);
       }
       if (signal.type === "offer" || signal.type === "answer") {
-        await connection.setRemoteDescription(signal.data);
+        await connection.setRemoteDescription(udpDescription(signal.data));
         for (const candidate of peer.pendingIce.splice(0)) {
           await connection.addIceCandidate(candidate).catch(() => undefined);
         }
@@ -210,7 +281,9 @@ export class DirectRoom {
             if (transceiver.receiver.track.kind === "video") preferScreenCodec(transceiver);
           }
           await connection.setLocalDescription(await connection.createAnswer());
-          this.send({ type: "answer", data: connection.localDescription });
+          if (connection.localDescription) {
+            this.send({ type: "answer", data: udpDescription(connection.localDescription) });
+          }
         }
       }
     } catch {
@@ -240,7 +313,7 @@ export class DirectRoom {
 
   async availableBitrate() {
     const reports = await Promise.allSettled([...this.peers.values()]
-      .filter(({ connection }) => connection.connectionState === "connected")
+      .filter(peer => peer.udpReady)
       .map(({ connection }) => connection.getStats()));
     const estimates: number[] = [];
     for (const report of reports) {

@@ -6,7 +6,7 @@ const { registerSignalingHandler } = require("./signaling.cjs");
 const { configureUpdates } = require("./updates.cjs");
 
 const appPage = "app://dstream/";
-const csp = "default-src 'self'; connect-src 'self' ws://127.0.0.1:8787 wss:; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-src 'none'";
+const csp = "default-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-src 'none'";
 protocol.registerSchemesAsPrivileged([{ scheme: "app", privileges: {
   standard: true, secure: true, supportFetchAPI: true,
 } }]);

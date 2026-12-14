@@ -6,12 +6,12 @@ Aplicativo para compartilhar uma janela ou um monitor entre PCs com Windows 11. 
 
 - **Captura nativa.** O DStream lista os monitores e as janelas do Windows em um seletor próprio. O executável Rust `dstream-capture.exe` captura a fonte escolhida com Windows Graphics Capture e Direct3D 11, aplica os limites de resolução e FPS e entrega os quadros por um canal local.
 - **Aplicativo.** O Electron inclui seu próprio Chromium para exibir a interface TypeScript e Tailwind, reproduzir a prévia e transmitir com WebRTC. O runtime incluído aumenta o tamanho do instalador.
-- **Sessão.** O serviço Rust com Axum mantém as salas em memória e encaminha mensagens de sinalização. No modo local, o aplicativo inicia o serviço automaticamente antes de transmitir ou entrar. Cada espectador recebe o vídeo e o áudio diretamente do PC transmissor. O código de 16 caracteres dá acesso a até dez vagas e expira ao encerrar a live.
+- **Sessão.** O PC transmissor inicia o sinalizador Rust durante a live. O convite carrega o endereço, a porta, um identificador de oito caracteres, o token de acesso e a impressão digital do certificado. O espectador valida o certificado antes de enviar o token. A sala existe em memória, tem até dez vagas e desaparece ao encerrar a live. Cada espectador recebe vídeo e áudio diretamente do transmissor por WebRTC sobre UDP.
 - **Qualidade.** O botão **Qualidade de vídeo** abre os controles. A seleção manual oferece 480p, 720p, 1080p e QHD (1440p) a 30 ou 60 FPS. O modo automático parte de 720p30 e ajusta o perfil quando há estimativas disponíveis no WebRTC. A negociação de vídeo prefere H.264 e mantém os demais codecs compatíveis disponíveis. O encoder prioriza a nitidez e pode reduzir os FPS quando a conexão aperta. A prévia mostra as dimensões da captura e o player mostra as dimensões efetivamente recebidas. O player alinha a imagem aos pixels físicos do monitor. Em tela cheia, ele amplia o vídeo para ocupar o maior espaço possível, preservando a proporção. QHD aproveita uma fonte com pixels disponíveis até 2560 × 1440.
 
 - **Áudio.** Ao compartilhar um monitor, o DStream mistura os aplicativos com áudio ativo e exclui o Discord desktop. Ao compartilhar uma janela, inclui o áudio da árvore de processos do aplicativo, inclusive outras abas do Chrome. O estúdio pode silenciar a transmissão, e o espectador controla seu próprio volume. Sons de sessões sem processo identificável não entram na mistura do monitor.
 
-O MongoDB e a codificação dedicada por hardware continuam previstos na arquitetura.
+A codificação dedicada por hardware continua prevista na arquitetura.
 
 ## Executar no Windows 11
 
@@ -22,7 +22,7 @@ npm.cmd ci
 npm.cmd run dev
 ```
 
-Clique em **Transmitir tela**, escolha um monitor ou janela no seletor e clique em **Compartilhar**. Em outro terminal, execute `npm.cmd start` para abrir uma segunda instância sem recompilar. Cole o código nessa instância e clique em **Entrar**. Ao testar um monitor no mesmo PC, você pode silenciar o player do espectador para evitar que o som dele volte para a captura. No estúdio, **Janela de stream** controla a borda amarela da fonte. A borda começa ativa. Para desativá-la durante a live, o app solicita autorização ao Windows. A configuração do sistema fica em **Privacidade e segurança** nas permissões de borda de captura (`ms-settings:privacy-graphicscapturewithoutborder`).
+Clique em **Transmitir tela**, escolha um monitor ou janela no seletor e clique em **Compartilhar**. Em outro terminal, execute `npm.cmd start` para abrir uma segunda instância sem recompilar. No estúdio, clique em **Copiar convite**. Cole o convite completo na segunda instância e clique em **Entrar**. Ao testar um monitor no mesmo PC, você pode silenciar o player do espectador para evitar que o som dele volte para a captura. No estúdio, **Janela de stream** controla a borda amarela da fonte. A borda começa ativa. Para desativá-la durante a live, o app solicita autorização ao Windows. A configuração do sistema fica em **Privacidade e segurança** nas permissões de borda de captura (`ms-settings:privacy-graphicscapturewithoutborder`).
 
 Ao clicar no **X**, a janela é recolhida para a área de notificação do Windows e a transmissão continua. Clique no ícone do DStream para reabrir a janela. Pelo botão direito do mouse, o menu oferece **Abrir DStream** e **Sair do DStream**. Se o ícone estiver oculto, procure-o na seta **˄** da barra de tarefas.
 
@@ -44,13 +44,10 @@ O comando `npm.cmd run package:win` também gera os três arquivos localmente. A
 
 ## Testar entre computadores
 
-O cliente usa `ws://127.0.0.1:8787/ws` por padrão para duas instâncias no mesmo PC. As instâncias compartilham o serviço local na porta 8787, que encerra ao ficar cerca de um minuto sem salas. Em caso de conflito de porta, a interface informa o problema antes de iniciar a captura. Para testar em máquinas diferentes, configure ambos os clientes com o mesmo endereço `wss://` antes de compilar a interface ou gerar o instalador.
+Deixe **Endereço do convite** em branco para usar o modo automático. Ao iniciar a live, o DStream consulta o IP público por HTTPS e inclui esse endereço e o IP da rede local no mesmo convite. O espectador tenta ambos e entra pelo primeiro que apresentar o certificado correto. Se a consulta falhar, o estúdio indica que o convite vale para a rede local. A consulta envia apenas uma requisição de descoberta de IP. [API do ipify](https://www.ipify.org/)
 
-| Variável | Uso |
-| --- | --- |
-| `VITE_DSTREAM_SIGNAL_URL` | Endpoint de sinalização do cliente, por exemplo `wss://sinal.exemplo.com/ws`. |
-| `VITE_DSTREAM_STUN_URL` | Endereço `stun:` opcional para descobrir caminhos diretos através de NAT. |
-| `DSTREAM_BIND` | Endereço de escuta do serviço Rust. O padrão é `127.0.0.1:8787`. |
-| `DSTREAM_ALLOWED_ORIGINS` | Origens aceitas pelo WebSocket, separadas por vírgula. O padrão aceita `app://dstream` e o Vite local. |
+O modo automático anuncia a porta TCP 8787. Em IPv4 com roteador NAT, o encaminhamento da porta TCP externa deve apontar para a TCP 8787 do PC transmissor. O firewall também precisa permitir o acesso ao sinalizador. Use **Endereço do convite** para substituir a detecção ou anunciar outra porta externa, no formato `IP:porta` ou `[IPv6]:porta`. Sob CGNAT, o encaminhamento no roteador doméstico pode ser insuficiente. [RFC sobre endereços compartilhados em CGNAT](https://www.rfc-editor.org/rfc/rfc6598)
 
-Para um ensaio remoto, execute a sinalização separadamente com `cargo run --locked --manifest-path signaling/Cargo.toml` no host escolhido e exponha seu endpoint por um proxy HTTPS com WebSocket. A conexão pode falhar quando as redes dos participantes exigem retransmissão.
+Em convites para IP público, o WebRTC usa STUN para descobrir possíveis rotas diretas. O padrão é `stun:stun.cloudflare.com:3478`; `VITE_DSTREAM_STUN_URL` permite configurar outro servidor STUN antes de compilar a interface. A porta TCP 8787 é usada para sinalização. As portas UDP da mídia são negociadas pelo WebRTC. Se a rede bloquear a rota UDP direta, o espectador recebe uma mensagem de falha mesmo que a sinalização esteja acessível. [STUN da Cloudflare](https://developers.cloudflare.com/realtime/turn/) · [Transportes do WebRTC](https://www.rfc-editor.org/rfc/rfc8835.html)
+
+O código de oito caracteres exibido no estúdio identifica a sala. O convite completo contém a credencial de acesso e deve ser compartilhado em um canal privado. Use dois clientes com suporte ao formato `DSTREAM1` durante o teste.
