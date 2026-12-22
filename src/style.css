@@ -99,6 +99,8 @@ svg { width: 17px; height: 17px; flex: 0 0 auto; }
 .settings { @apply flex min-h-[415px] flex-col gap-2.5 p-4; }
 .settings h2 { @apply text-[18px] font-bold tracking-tight; }
 .setting { @apply flex items-center gap-3 rounded-xl border border-line bg-[#131914] px-3 py-2.5; }
+.audio-warning { @apply rounded-xl border border-[#69502a] bg-[#302718] px-3 py-2 text-[13px] leading-5 text-[#ffdc9c]; }
+.border-setting:has(input:disabled) { cursor: default; }
 .setting svg { @apply text-muted; }
 .setting strong, .setting small { @apply block; }
 .setting strong { @apply text-sm font-semibold; }

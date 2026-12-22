@@ -1,4 +1,4 @@
-const { app, ipcMain, MessageChannelMain } = require("electron");
+const { app, ipcMain, MessageChannelMain, Notification } = require("electron");
 const { execFile, spawn } = require("node:child_process");
 const { join } = require("node:path");
 const { createInterface } = require("node:readline");
@@ -67,6 +67,23 @@ function readAudioPackets(stream, onPacket) {
   });
 }
 
+function warnSharedAudio(window) {
+  if (!Notification.isSupported()) return;
+  const notice = new Notification({
+    title: "DStream · Transmissão sem áudio",
+    body: "O Windows mistura o som de várias janelas. Para retomar o áudio, deixe aberta só a janela transmitida desse aplicativo.",
+    silent: true,
+  });
+  notice.on("click", () => {
+    if (window.isDestroyed()) return;
+    if (window.isMinimized()) window.restore();
+    window.show();
+    window.focus();
+  });
+  notice.show();
+  return notice;
+}
+
 function registerCaptureHandlers(window, appPage) {
   const executable = app.isPackaged
     ? join(process.resourcesPath, "dstream-capture.exe")
@@ -92,8 +109,10 @@ function registerCaptureHandlers(window, appPage) {
     session.port.close();
     session.child.stdin.destroy();
     session.child.kill();
-    session.audio.stdin.destroy();
-    session.audio.kill();
+    clearTimeout(session.noticeTimer);
+    session.notice?.close();
+    session.audio?.stdin.destroy();
+    session.audio?.kill();
   }
 
   ipcMain.handle("capture:list", async (event) => {
@@ -127,9 +146,9 @@ function registerCaptureHandlers(window, appPage) {
     const child = spawn(executable, ["run", source, String(height), String(fps)], {
       windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
     });
-    const audio = spawn(executable, ["audio", source, String(process.pid)], {
+    const audio = source.startsWith("w:") ? spawn(executable, ["audio", source], {
       windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
-    });
+    }) : undefined;
     const { port1, port2 } = new MessageChannelMain();
     const state = { request, child, audio, port: port1, requested: false, audioRequested: false, borderPending: false };
     active = state;
@@ -157,29 +176,44 @@ function registerCaptureHandlers(window, appPage) {
       port1.postMessage(frame);
     }, (reason) => stop(state, reason));
 
-    const audioMessages = createInterface({ input: audio.stderr, crlfDelay: Infinity });
-    audioMessages.on("line", (line) => {
-      if (active === state && line === "AUDIO ready") {
-        port1.postMessage({ type: "audio-status", status: "ready" });
-      }
-    });
-    const reportAudioUnavailable = () => {
-      if (active === state) port1.postMessage({ type: "audio-status", status: "unavailable" });
-    };
-    audio.on("error", reportAudioUnavailable);
-    audio.on("close", reportAudioUnavailable);
-    readAudioPackets(audio.stdout, (pcm) => {
-      if (active !== state || !state.audioRequested) return;
-      state.audioRequested = false;
-      port1.postMessage({ type: "audio", pcm });
-    });
+    if (audio) {
+      const audioMessages = createInterface({ input: audio.stderr, crlfDelay: Infinity });
+      audioMessages.on("line", (line) => {
+        const match = /^AUDIO (ready|shared|unavailable)$/.exec(line);
+        if (active === state && match) {
+          const status = match[1];
+          port1.postMessage({ type: "audio-status", status });
+          clearTimeout(state.noticeTimer);
+          state.notice?.close();
+          state.notice = undefined;
+          if (status === "shared") {
+            // Pause immediately, but don't notify for a transient popup.
+            state.noticeTimer = setTimeout(() => {
+              if (active === state) state.notice = warnSharedAudio(window);
+            }, 750);
+          }
+        }
+      });
+      const reportAudioUnavailable = () => {
+        clearTimeout(state.noticeTimer);
+        state.notice?.close();
+        if (active === state) port1.postMessage({ type: "audio-status", status: "unavailable" });
+      };
+      audio.on("error", reportAudioUnavailable);
+      audio.on("close", reportAudioUnavailable);
+      readAudioPackets(audio.stdout, (pcm) => {
+        if (active !== state || !state.audioRequested) return;
+        state.audioRequested = false;
+        port1.postMessage({ type: "audio", pcm });
+      });
+    }
 
     port1.on("message", ({ data }) => {
       if (active !== state || !data) return;
       if (data.type === "pull" && !state.requested) {
         state.requested = true;
         child.stdin.write("frame\n");
-      } else if (data.type === "pull-audio") {
+      } else if (audio && data.type === "pull-audio") {
         state.audioRequested = true;
       } else if (data.type === "profile" && isProfile(data.height, data.fps)) {
         child.stdin.write(`profile ${data.height} ${data.fps}\n`);

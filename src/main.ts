@@ -22,7 +22,6 @@ const app = document.querySelector<HTMLDivElement>("#app")!;
 let room: DirectRoom | undefined;
 let capture: NativeSession | undefined;
 let audioStatus: AudioStatus = "starting";
-let audioDescription = "";
 let startedAt = 0;
 let viewTimer = 0;
 let playbackTimer = 0;
@@ -127,7 +126,6 @@ async function start() {
     if (!selected || generation !== attempt) return;
     setText("home-message", "Abrindo a fonte de vídeo…");
     audioStatus = "starting";
-    audioDescription = selected.kind === "monitor" ? "Som do PC sem Discord" : "Som do aplicativo";
     const session = await startCapture(selected, initialProfile, (reason) => {
       if (generation === attempt) home(reason);
     }, (status) => {
@@ -173,9 +171,12 @@ function present(source: MediaStream, sourceName: string, address: string) {
       <aside class="panel settings">
         <h2>Configurações</h2>
         <label class="setting border-setting">
-          ${volumeOn}<div><strong id="audio-label">Áudio da transmissão</strong><small id="audio-state" role="status"></small></div>
+          <span id="audio-icon"></span><div><strong id="audio-label">Áudio da transmissão</strong><small id="audio-state" role="status"></small></div>
           <input id="stream-audio" type="checkbox" aria-labelledby="audio-label" aria-describedby="audio-state" />
         </label>
+        <p class="audio-warning" id="audio-warning" role="alert" hidden>
+          O Windows mistura o som de várias janelas. Para retomar o áudio, deixe aberta só a janela transmitida desse aplicativo. No navegador, você pode manter várias guias nela.
+        </p>
         <button class="setting quality-trigger" id="open-quality" type="button" aria-haspopup="dialog" aria-controls="quality-popup">
           ${signal}<div><strong>Qualidade de vídeo</strong><small id="active-quality">Automática · 720p · 30 fps</small></div>${chevron}
         </button>
@@ -235,7 +236,6 @@ function present(source: MediaStream, sourceName: string, address: string) {
     if (track) track.enabled = (event.currentTarget as HTMLInputElement).checked;
     syncStudioAudio();
   };
-  syncStudioAudio();
   room = new DirectRoom(source, address, {
     ready: (code, shareable, localOnly) => {
       invite = shareable ?? "";
@@ -249,6 +249,8 @@ function present(source: MediaStream, sourceName: string, address: string) {
       setText("people", `${count} de 10 espectadores`);
     },
   });
+
+  syncStudioAudio();
 
   let nextCheck = Date.now() + 4000;
   let stable = 0;
@@ -277,9 +279,17 @@ function syncStudioAudio() {
   const track = capture?.stream.getAudioTracks()[0];
   control.disabled = audioStatus !== "ready" || !track;
   control.checked = !control.disabled && track?.enabled === true;
-  setText("audio-state", audioStatus === "starting" ? "Preparando o áudio do Windows…" :
-    audioStatus === "unavailable" ? "Áudio indisponível para esta fonte" :
-      control.checked ? audioDescription : "Áudio silenciado");
+  room?.setAudioAvailable(control.checked);
+  el("audio-icon").innerHTML = control.checked ? volumeOn : volumeOff;
+  const messages: Record<AudioStatus, string> = {
+    monitor: "Monitor · somente vídeo",
+    starting: "Preparando o áudio do Windows…",
+    shared: "Som pausado · somente vídeo",
+    unavailable: "Áudio indisponível para esta janela",
+    ready: control.checked ? "Som da janela selecionada" : "Áudio silenciado",
+  };
+  el("audio-warning").hidden = audioStatus !== "shared";
+  setText("audio-state", messages[audioStatus]);
 }
 
 function bindStreamBorder() {
@@ -398,7 +408,7 @@ function watch(invite: string) {
   el("leave").onclick = () => home();
   const video = el<HTMLVideoElement>("media");
   stopVideoLayout = fitViewerVideo(video);
-  const updateViewerAudio = bindViewerAudio(video);
+  const viewerAudio = bindViewerAudio(video);
   const player = el("player");
   const full = el<HTMLButtonElement>("fullscreen");
   player.addEventListener("fullscreenchange", () => {
@@ -439,13 +449,14 @@ function watch(invite: string) {
       }, 12000);
     },
     error: home,
+    audioAvailable: viewerAudio.setAvailable,
     stream: (source) => {
       if (video.srcObject !== source) video.srcObject = source;
-      updateViewerAudio();
+      viewerAudio.sync();
       void video.play().catch(() => {
         if (!video.isConnected) return;
         video.muted = true;
-        updateViewerAudio();
+        viewerAudio.sync();
         void video.play().catch(() => {
           if (!video.isConnected) return;
           video.controls = true;
@@ -461,11 +472,12 @@ function bindViewerAudio(video: HTMLVideoElement) {
   const volume = el<HTMLInputElement>("volume");
   video.volume = Number(volume.value) / 100;
 
+  let hostAvailable = true;
   function sync() {
-    const available = video.srcObject instanceof MediaStream && video.srcObject.getAudioTracks().length > 0;
+    const available = hostAvailable && video.srcObject instanceof MediaStream && video.srcObject.getAudioTracks().length > 0;
     const muted = video.muted || video.volume === 0;
     mute.disabled = volume.disabled = !available;
-    mute.innerHTML = muted ? volumeOff : volumeOn;
+    mute.innerHTML = !available || muted ? volumeOff : volumeOn;
     mute.setAttribute("aria-label", muted ? "Ativar som" : "Silenciar áudio");
     setText("viewer-audio-state", available ? (muted ? "Som silenciado" : "Som da transmissão") : "Sem áudio");
   }
@@ -485,7 +497,13 @@ function bindViewerAudio(video: HTMLVideoElement) {
     video.muted = video.volume === 0;
     sync();
   };
-  return sync;
+  return {
+    sync,
+    setAvailable(available: boolean) {
+      hostAvailable = available;
+      sync();
+    },
+  };
 }
 
 window.addEventListener("keydown", (event) => {

@@ -7,6 +7,7 @@ type Signal =
   | { type: "viewer" | "left"; peer: string }
   | { type: "offer" | "answer"; peer?: string; data: RTCSessionDescriptionInit }
   | { type: "ice"; peer?: string; data: RTCIceCandidateInit }
+  | { type: "audio-available"; data: boolean }
   | { type: "ended" };
 
 declare global {
@@ -38,6 +39,7 @@ interface RoomCallbacks {
   count?: (count: number) => void;
   stream?: (stream: MediaStream) => void;
   connected?: () => void;
+  audioAvailable?: (available: boolean) => void;
 }
 
 type Peer = {
@@ -46,6 +48,7 @@ type Peer = {
   timeout: number;
   udpReady: boolean;
   media?: MediaStream;
+  audioSender?: RTCRtpSender;
   stopWatching?: () => void;
 };
 
@@ -87,6 +90,7 @@ export class DirectRoom {
   private deadline: number;
   private messageQueue = Promise.resolve();
   private profile = initialProfile;
+  private audioAvailable = false;
 
   constructor(private source: MediaStream | null, value: string, private callbacks: RoomCallbacks) {
     this.deadline = window.setTimeout(() => this.fail("A sinalização não respondeu. Confira o endereço e a porta."), 12000);
@@ -239,10 +243,15 @@ export class DirectRoom {
     }
     if (signal.type === "error") return this.fail(signalErrors[signal.code] || "Erro de sinalização.");
     if (signal.type === "ended") return this.fail("A transmissão foi encerrada.");
+    if (signal.type === "audio-available") {
+      if (!this.source) this.callbacks.audioAvailable?.(signal.data);
+      return;
+    }
     const id = signal.peer || "";
     if (signal.type === "left") return this.remove(id);
     if (signal.type === "viewer" && this.source) {
-      const { connection } = this.createPeer(id);
+      const peer = this.createPeer(id);
+      const { connection } = peer;
       try {
         for (const track of this.source.getTracks()) {
           const transceiver = connection.addTransceiver(track, {
@@ -252,11 +261,15 @@ export class DirectRoom {
           if (track.kind === "video") {
             preferScreenCodec(transceiver);
             await this.configureSender(transceiver.sender);
+          } else if (track.kind === "audio") {
+            peer.audioSender = transceiver.sender;
+            if (!this.audioAvailable) await peer.audioSender.replaceTrack(null);
           }
         }
         await connection.setLocalDescription(await connection.createOffer());
         if (connection.localDescription) {
           this.send({ type: "offer", peer: id, data: udpDescription(connection.localDescription) });
+          this.send({ type: "audio-available", peer: id, data: this.audioAvailable });
         }
       } catch {
         this.remove(id);
@@ -302,6 +315,21 @@ export class DirectRoom {
     parameters.encodings[0].maxFramerate = this.profile.fps;
     // The native capture process also caps the frame dimensions and cadence.
     await sender.setParameters(parameters).catch(() => undefined);
+  }
+
+  setAudioAvailable(available: boolean) {
+    if (!this.source || available === this.audioAvailable) return;
+    this.audioAvailable = available;
+    // Keep the negotiated audio slot so resuming never interrupts the video.
+    const track = available ? this.source.getAudioTracks()[0] : null;
+    for (const [id, peer] of this.peers) {
+      this.send({ type: "audio-available", peer: id, data: available });
+      void peer.audioSender?.replaceTrack(track).catch(() => {
+        if (this.peers.get(id) === peer && this.audioAvailable === available) {
+          this.send({ type: "audio-available", peer: id, data: false });
+        }
+      });
+    }
   }
 
   async setProfile(profile: Profile) {

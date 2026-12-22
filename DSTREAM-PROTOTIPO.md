@@ -1,21 +1,22 @@
 # DStream — Especificação do protótipo
 
 
-**Situação** A versão 0.2.3 tem captura nativa de vídeo e áudio no Windows 11 e transporte de mídia direto por UDP. O anfitrião inicia a sinalização TLS durante a live e mantém a sala em memória.
+**Situação** A versão 0.2.4 tem captura nativa de vídeo e áudio de janelas no Windows 11 e transporte de mídia direto por UDP. O anfitrião inicia a sinalização TLS durante a live e mantém a sala em memória.
 
 ## 1. Objetivo esperado
 
 Permitir que uma pessoa compartilhe um monitor ou uma janela com até **10 espectadores** em PCs Windows 11. O mesmo aplicativo instalado por `.exe` serve para transmitir e assistir. O espectador cola o convite completo, clica em **Entrar** e acompanha a transmissão ao vivo assim que conecta. A experiência deve favorecer baixo atraso para que amigos possam reagir juntos em uma chamada no Discord.
 
-Cada espectador recebe vídeo e áudio diretamente do PC transmissor. O próprio anfitrião coordena a sessão e a conexão por um sinalizador local. O estado existe em memória durante a live. A primeira versão trabalha com mídia ao vivo, sem gravação, replay, contas, aprovação manual de entrada ou chamada de voz integrada.
+Cada espectador recebe vídeo e, quando disponível, áudio diretamente do PC transmissor. O próprio anfitrião coordena a sessão e a conexão por um sinalizador local. O estado existe em memória durante a live. A primeira versão trabalha com mídia ao vivo, sem gravação, replay, contas, aprovação manual de entrada ou chamada de voz integrada.
 
 ## 2. Regras de funcionamento
 
 | Recurso | Comportamento esperado |
 | --- | --- |
-| Monitor inteiro | Exibe somente o monitor selecionado. Compartilha o áudio do PC, com o Discord desktop excluído, independentemente do monitor escolhido. |
-| Janela de aplicativo | Exibe a janela selecionada e captura o áudio dos processos associados ao aplicativo. A captura acompanha a árvore de processos do aplicativo. No Chrome, inclui o som das abas e janelas reproduzido pela mesma árvore. |
-| Discord e microfone | O modo monitor exclui o Discord desktop. O áudio vem da saída de reprodução do Windows. Quem transmite continua ouvindo localmente tanto a chamada quanto o conteúdo. |
+| Monitor inteiro | Transmite somente a imagem do monitor selecionado. O controle de som permanece desabilitado. |
+| Janela de aplicativo | Transmite a imagem da janela escolhida e o áudio de sua árvore de processos quando a janela está isolada. No navegador, inclui as guias em segundo plano. |
+| Janelas com áudio compartilhado | A live continua só com vídeo. O estúdio explica a pausa e como resolvê-la. Quando a janela volta a ficar isolada, o som retorna se o anfitrião não tiver silenciado a transmissão. |
+| Outros aplicativos e microfone | O DStream não abre o microfone. A chamada do Discord e os outros aplicativos em árvores independentes ficam fora da captura ao transmitir o navegador. A reprodução local continua normal. |
 | Entrada e saída | Qualquer pessoa com o convite válido pode entrar enquanto houver vaga. Quem entra vê o ponto atual da live. A saída de um espectador libera sua vaga. O convite perde a validade ao encerrar a transmissão. |
 | Qualidade manual | Oferece 480p, 720p, 1080p e QHD (1440p) a 30 ou 60 FPS no pop-up de qualidade. O capturador preserva o formato da fonte e limita a saída a suas dimensões físicas. A taxa real de quadros também depende da fonte capturada e do PC. |
 | Qualidade automática | Escolhe um perfil inicial e pode ajustar taxa de bits, resolução e FPS durante a live. A adaptação prioriza o atraso e mantém a sessão e o convite ativos. |
@@ -26,7 +27,7 @@ Cada espectador recebe vídeo e áudio diretamente do PC transmissor. O próprio
 ```mermaid
 flowchart LR
     W["Monitor ou janela selecionada"] -->|Windows Graphics Capture e D3D11| C["Capturador Rust"]
-    A["Áudio dos aplicativos do Windows"] -->|WASAPI por processo| C
+    A["Áudio opcional da janela selecionada"] -->|WASAPI por processo| C
     C -->|Quadros I420 e PCM por pipes locais| H["DStream Electron — transmissor"]
     H -->|WebRTC direto por UDP| V["DStream Electron — espectador"]
     H <-->|WSS local| S["Axum e rustls — PC do transmissor"]
@@ -40,7 +41,7 @@ flowchart LR
 | Aplicativo | Electron com Chromium incluído, TypeScript, Vite e Tailwind. A interface tem um seletor próprio, prévia, qualidade, código, espectadores conectados e reprodução. O instalador NSIS inclui o aplicativo e o capturador Rust. [Modelo de processos do Electron](https://www.electronjs.org/docs/latest/tutorial/process-model) |
 | Captura de vídeo | O executável Rust usa a crate `windows-capture`, Windows Graphics Capture e Direct3D 11 para enumerar e capturar monitores e janelas. A captura começa após o usuário confirmar a fonte no seletor do DStream. [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture) · [windows-capture](https://docs.rs/windows-capture/latest/windows_capture/) |
 | Ponte local | O processo principal do Electron abre o capturador, valida a fonte escolhida e troca comandos e quadros binários por pipes. O renderizador isolado recebe cada quadro por um `MessagePort`. A ponte solicita um quadro de vídeo por vez e recebe o PCM em um processo auxiliar, com um pedido de áudio pendente por vez para limitar a fila. [Canais de mensagens do Electron](https://www.electronjs.org/docs/latest/tutorial/message-ports) |
-| Codificação e reprodução | O Chromium cria uma trilha de vídeo a partir dos quadros I420 e uma trilha de áudio a partir do PCM. Cada espectador recebe as duas trilhas por uma conexão WebRTC direta sobre UDP e o player do DStream reproduz a mídia. [Recepção de trilhas no WebRTC](https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection/track_event) |
+| Codificação e reprodução | O Chromium cria uma trilha de vídeo a partir dos quadros I420 e, para janelas, uma trilha de áudio a partir do PCM. Cada espectador recebe as trilhas disponíveis por uma conexão WebRTC direta sobre UDP e o player do DStream reproduz a mídia. [Recepção de trilhas no WebRTC](https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection/track_event) |
 | Sinalização | O Electron inicia um processo Rust por live no PC de quem transmite. Axum e rustls escutam na porta TCP 8787 com um certificado efêmero. Os apps usam WSS para trocar SDP e ICE. O processo principal do Electron valida o certificado e encaminha mensagens ao renderizador por um canal IPC. [Conexões WebRTC e sinalização](https://webrtc.org/getting-started/peer-connections) |
 | Atualização no Windows | O aplicativo instalado consulta as versões estáveis no GitHub Releases. O download e o reinício dependem da confirmação do usuário. O GitHub serve o instalador e os metadados de atualização. |
 
@@ -49,12 +50,14 @@ flowchart LR
 1. O capturador Rust controla dimensões, proporção e cadência antes de converter para I420. A versão 0.2 lê a textura da GPU para a memória do sistema. O custo de cópia, dimensionamento e conversão deve ser medido nos perfis de 30 e 60 FPS.
 2. O renderizador cria uma trilha com os quadros. O ajuste de perfil altera os limites do capturador e do emissor WebRTC durante a mesma sessão. Cada conexão negocia e codifica via Chromium. O receptor alinha a imagem à grade física do monitor. Em janela, limita a exibição ao tamanho recebido ou ao espaço disponível. Em tela cheia, também amplia o vídeo até a borda permitida pela proporção da fonte.
 3. Na próxima etapa, avaliar H.264 por Media Foundation e envio de mídia já codificada via Rust. O objetivo é reduzir cópias e reutilizar a codificação entre espectadores. [Media Foundation em baixa latência](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-low-latency) · [Exemplos do webrtc-rs](https://github.com/webrtc-rs/webrtc/blob/master/examples/README.md)
-4. O capturador produz PCM estéreo a 48 kHz em blocos de 10 ms. O Electron cria uma faixa de áudio junto à faixa de vídeo e o Chromium negocia a codificação WebRTC, com Opus entre os codecs disponíveis. O espectador tem controle de volume e mudo.
+4. Para uma janela isolada, o capturador produz PCM estéreo a 48 kHz em blocos de 10 ms. O Electron cria uma faixa de áudio junto à faixa de vídeo e o Chromium negocia a codificação WebRTC, com Opus entre os codecs disponíveis. O espectador tem controle de volume e mudo.
 
 ### Seleção de áudio
 
-- **Monitor.** O capturador enumera as sessões de reprodução e mistura as árvores de processos identificadas, excluindo o Discord desktop e processos vinculados à captura do DStream. A descoberta se repete durante a live para acompanhar novas sessões. O modo preserva a saída do Discord no computador de quem transmite. Sessões do sistema sem um processo identificável ficam fora dessa mistura. [Loopback por árvore de processos no WASAPI](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params) · [Enumeração de sessões de áudio](https://learn.microsoft.com/en-us/windows/win32/api/audiopolicy/nf-audiopolicy-iaudiosessionmanager2-getsessionenumerator)
-- **Janela de aplicativo.** O identificador da janela seleciona a árvore de processos do aplicativo. A imagem continua restrita à janela escolhida. O áudio acompanha a árvore inteira, inclusive outras janelas e abas do Chrome ligadas ao mesmo processo principal.
+- **Monitor.** O Electron inicia só o processo de vídeo. O capturador de áudio rejeita IDs de monitor e o renderizador cria somente uma trilha de vídeo.
+- **Janela.** O capturador confere o identificador da janela (HWND) e o processo proprietário (PID). O [WASAPI](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params) inclui o processo selecionado e seus descendentes. [Navegadores Chromium](https://chromium.googlesource.com/chromium/src/+/HEAD/media/audio/) podem compartilhar o serviço de áudio entre janelas. O Windows não fornece aqui uma separação das amostras por janela ou guia.
+- **Detecção de conflito.** O capturador reavalia as janelas enumeráveis pelo Windows e a árvore de processos a cada 50 ms durante a captura. Os blocos aguardam uma nova verificação antes de sair. Se outra janela estiver na árvore, o capturador descarta a fila, fecha o cliente WASAPI e repete a verificação a cada 250 ms. Falhas de verificação também suspendem o áudio. A detecção é conservadora e pode pausar o som mesmo com a segunda janela silenciosa. Janelas invisíveis ou que apareçam e desapareçam entre verificações podem escapar à detecção.
+- **Aviso e retomada.** Durante o conflito, o estúdio orienta a manter apenas a janela transmitida do aplicativo. Após 750 ms, o DStream também solicita uma notificação silenciosa ao Windows. O emissor WebRTC suspende o áudio com [replaceTrack(null)](https://developer.mozilla.org/en-US/docs/Web/API/RTCRtpSender/replaceTrack) e mantém o vídeo. O sinalizador encaminha apenas um indicador de disponibilidade do som do anfitrião para cada espectador. Quando o conflito termina, a faixa pode ser recolocada sem renegociar a live.
 - **Controles.** Quem transmite pode silenciar a faixa no estúdio. Quem assiste ajusta o volume do próprio player. O som da prévia fica silenciado para manter a audição local pela saída original do Windows.
 
 ## 4. Fluxo de execução
@@ -62,7 +65,7 @@ flowchart LR
 ### Quem transmite
 
 1. Abrir o DStream, preencher **Endereço do convite** se precisar anunciar um IP específico e clicar em **Transmitir tela**. Escolher a fonte e confirmar em **Compartilhar**.
-2. O capturador Rust abre a fonte. Após o primeiro quadro, o DStream mostra a prévia e inicia a sinalização no próprio PC. O capturador de áudio inicia em paralelo. Se o Windows não conseguir abrir a fonte de áudio, o estúdio avisa e mantém a captura de vídeo. O modo **Automático** começa em 720p30, com opção de alterar o perfil no estúdio.
+2. O capturador Rust abre a fonte. Após o primeiro quadro, o DStream mostra a prévia e inicia a sinalização no próprio PC. Para janelas, o capturador de áudio inicia em paralelo. Se o Windows não conseguir abrir a fonte de áudio, o estúdio avisa e mantém a captura de vídeo. O modo **Automático** começa em 720p30, com opção de alterar o perfil no estúdio.
 3. O sinalizador abre a porta TCP 8787, gera o certificado e cria as credenciais locais. O anfitrião comprova seu papel com um token separado, usado pela conexão de loopback.
 4. O transmissor mantém o canal WSS aberto, clica em **Copiar convite** e compartilha o convite completo. A tela de transmissão mostra a fonte, a qualidade atual, o número de espectadores e o botão **Encerrar**.
 5. Para cada entrada, o transmissor cria uma conexão WebRTC, negocia as trilhas pela API e envia a mídia diretamente assim que o caminho é estabelecido.
@@ -71,7 +74,7 @@ flowchart LR
 
 1. Abrir o DStream, colar o convite completo e clicar em **Entrar**.
 2. O aplicativo abre uma conexão TLS com o endereço do convite e compara o SHA-256 do certificado recebido com a impressão digital esperada. Após a verificação, envia o token. O sinalizador valida a credencial e a disponibilidade de vaga.
-3. Os dois PCs trocam oferta, resposta e candidatos ICE pela API. Depois de confirmar o caminho direto, o espectador passa a receber vídeo e áudio ao vivo. Um quadro-chave torna possível iniciar a reprodução no ponto atual da live.
+3. Os dois PCs trocam oferta, resposta e candidatos ICE pela API. Depois de confirmar o caminho direto, o espectador recebe o vídeo ao vivo e o áudio disponível. Um quadro-chave torna possível iniciar a reprodução no ponto atual da live.
 4. Se o convite for inválido, a sala estiver cheia, a sessão acabar ou a conexão direta falhar, a interface indica o motivo. O espectador pode sair sem interferir nas outras conexões.
 
 ### Encerramento e recuperação
@@ -100,8 +103,8 @@ O convite começa com `DSTREAM1.` e codifica o IP, a porta anunciada, um endere�
 
 | Etapa | Ensaio | Resultado esperado |
 | --- | --- | --- |
-| 1. Captura local e áudio do monitor | Testar duas telas ou mais, captura de janela, Discord em chamada durante a reprodução de um vídeo e Discord reiniciado durante a captura. | O vídeo segue apenas a fonte selecionada. O som de teste chega ao fluxo de saída, enquanto a chamada permanece audível apenas localmente. A captura inclui somente as sessões associadas a processos identificados. |
-| 2. Áudio de aplicativo | Reproduzir sons em duas abas do Chrome e em outro aplicativo, e selecionar uma janela do Chrome. | O som das abas na árvore do Chrome chega ao espectador. O áudio do outro aplicativo fica fora. |
+| 1. Monitor | Compartilhar cada monitor com vídeo e chamada do Discord tocando. | Há somente uma trilha de vídeo. O espectador vê “Sem áudio”. |
+| 2. Áudio de janela | Tocar sons em duas guias do Brave e em outro aplicativo. Abrir e fechar uma segunda janela do mesmo processo. Entrar na live durante a pausa e testar o mudo manual. | As duas guias são audíveis sem o outro aplicativo. Durante o conflito, o vídeo continua e o áudio para. O estúdio exibe o aviso. O som volta automaticamente, respeitando o mudo. |
 | 3. Live entre dois PCs | Executar o aplicativo em desenvolvimento em dois PCs Windows 11, testar 720p30 na rede local e repetir entre redes diferentes com um endereço acessível. Entrar após o início e testar um convite encerrado. | O espectador chega ao ao vivo com áudio e vídeo sincronizados. Um convite encerrado é recusado. As estatísticas confirmam um par ICE direto por UDP, e a sinalização carrega somente mensagens de controle. |
 | 4. Adaptação | Reduzir o upload disponível durante uma live em modo automático e depois restaurá-lo. Exercitar os perfis manuais de 30 e 60 FPS nas resoluções previstas, conforme o hardware. | O perfil automático se ajusta durante a live, sem trocar o convite ou provocar reconexão manual. A fila permanece limitada, e os perfis manuais aplicam os limites selecionados. |
 | 5. Capacidade e falhas | Conectar dez espectadores em um perfil que caiba no upload, testar uma 11ª entrada, simular redes sem rota direta e encerrar o transmissor abruptamente. | Dez vagas podem ser usadas, a 11ª entrada recebe aviso de sala cheia, a falha de rota direta é visível e a sessão expira após a perda do transmissor. |

@@ -393,8 +393,8 @@ fn run() -> Result<()> {
             let items: Vec<_> = sources()?.into_iter().map(|(source, _)| source).collect();
             serde_json::to_writer(io::stdout().lock(), &items)?;
         }
-        [command, id, owner] if command == "audio" => {
-            audio::capture(id, owner.parse()?)?;
+        [command, id] if command == "audio" => {
+            audio::capture(id)?;
         }
         [command, id, height, fps] if command == "run" => {
             let profile = Profile::from_fields(height, fps).ok_or("Perfil inválido.")?;

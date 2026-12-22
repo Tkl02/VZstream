@@ -314,6 +314,7 @@ async fn forward(service: &Service, participant: &Participant, message: &Value) 
     };
     let data = &message["data"];
     let valid = match kind {
+        "audio-available" => matches!(participant, Participant::Host) && data.is_boolean(),
         "ice" => data["candidate"]
             .as_str()
             .is_some_and(is_direct_udp_candidate),

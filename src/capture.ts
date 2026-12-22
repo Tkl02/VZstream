@@ -29,7 +29,7 @@ export async function selectSource(): Promise<CaptureSource | undefined> {
   picker.innerHTML = `
     <form method="dialog">
       <h2 id="source-picker-title">Compartilhar tela</h2>
-      <p>Escolha um monitor inteiro ou uma janela.</p>
+      <p>Monitores transmitem só vídeo. Em janelas, o som é incluído quando pode ser isolado.</p>
       <label>Fonte de vídeo<select autofocus required aria-label="Fonte de vídeo"></select></label>
       <div class="picker-actions">
         <button class="btn secondary" value="cancel" formnovalidate>Cancelar</button>
@@ -64,7 +64,7 @@ export type NativeSession = {
   stop(): void;
 };
 
-export type AudioStatus = "starting" | "ready" | "unavailable";
+export type AudioStatus = "monitor" | "starting" | "ready" | "shared" | "unavailable";
 
 type NativeMessage =
   | { type: "frame"; width: number; height: number; pixels: Uint8Array }
@@ -89,11 +89,12 @@ export function startCapture(
   const track = new Track({ kind: "video" });
   track.contentHint = "detail";
   const writer = track.writable.getWriter();
-  const audioTrack = typeof AudioData === "undefined" ? undefined : new Track({ kind: "audio" });
+  const audioTrack = source.kind === "window" && typeof AudioData !== "undefined"
+    ? new Track({ kind: "audio" }) : undefined;
   const audioWriter = audioTrack?.writable.getWriter();
   const stream = new MediaStream(audioTrack ? [track, audioTrack] : [track]);
   if (audioTrack) audioTrack.contentHint = "music";
-  else onAudioStatus("unavailable");
+  else onAudioStatus(source.kind === "monitor" ? "monitor" : "unavailable");
 
   return new Promise((resolve, reject) => {
     let port: MessagePort | undefined;
