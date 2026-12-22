@@ -18,3 +18,10 @@ contextBridge.exposeInMainWorld("dstreamSignaling", {
   open: (request, mode, value) => ipcRenderer.invoke("signaling:open", request, mode, value),
   close: request => ipcRenderer.invoke("signaling:close", request),
 });
+
+contextBridge.exposeInMainWorld("dstreamUpdates", {
+  check: () => ipcRenderer.send("updates:check"),
+  onStatus: (listener) => {
+    ipcRenderer.on("updates:status", (_event, state) => listener(state));
+  },
+});

@@ -253,19 +253,14 @@ export class DirectRoom {
       const peer = this.createPeer(id);
       const { connection } = peer;
       try {
-        for (const track of this.source.getTracks()) {
-          const transceiver = connection.addTransceiver(track, {
-            direction: "sendonly",
-            streams: [this.source],
-          });
-          if (track.kind === "video") {
-            preferScreenCodec(transceiver);
-            await this.configureSender(transceiver.sender);
-          } else if (track.kind === "audio") {
-            peer.audioSender = transceiver.sender;
-            if (!this.audioAvailable) await peer.audioSender.replaceTrack(null);
-          }
-        }
+        const options: RTCRtpTransceiverInit = { direction: "sendonly", streams: [this.source] };
+        const video = connection.addTransceiver(this.source.getVideoTracks()[0], options);
+        // Reserve an empty audio sender for monitor → window switches.
+        // No audio is captured or sent until a window has a live, enabled track.
+        const audio = this.audioAvailable && this.source.getAudioTracks()[0];
+        peer.audioSender = connection.addTransceiver(audio || "audio", options).sender;
+        preferScreenCodec(video);
+        await this.configureSender(video.sender);
         await connection.setLocalDescription(await connection.createOffer());
         if (connection.localDescription) {
           this.send({ type: "offer", peer: id, data: udpDescription(connection.localDescription) });

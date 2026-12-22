@@ -17,10 +17,11 @@ declare global {
   }
 }
 
-export async function selectSource(): Promise<CaptureSource | undefined> {
+export async function selectSource(currentId?: string, signal?: AbortSignal): Promise<CaptureSource | undefined> {
   const bridge = window.dstreamCapture;
   if (!bridge) throw new Error("Abra o aplicativo desktop para selecionar a fonte de captura.");
   const sources = await bridge.list();
+  if (signal?.aborted) return;
   if (!sources.length) throw new Error("O Windows não encontrou monitores ou janelas disponíveis.");
 
   const picker = document.createElement("dialog");
@@ -28,12 +29,12 @@ export async function selectSource(): Promise<CaptureSource | undefined> {
   picker.setAttribute("aria-labelledby", "source-picker-title");
   picker.innerHTML = `
     <form method="dialog">
-      <h2 id="source-picker-title">Compartilhar tela</h2>
-      <p>Monitores transmitem só vídeo. Em janelas, o som é incluído quando pode ser isolado.</p>
+      <h2 id="source-picker-title">${currentId ? "Mudar tela" : "Compartilhar tela"}</h2>
+      <p>Monitores transmitem só vídeo. Ao escolher uma janela, você compartilha o som do aplicativo, inclusive de outras janelas e guias que usam o mesmo processo.</p>
       <label>Fonte de vídeo<select autofocus required aria-label="Fonte de vídeo"></select></label>
       <div class="picker-actions">
         <button class="btn secondary" value="cancel" formnovalidate>Cancelar</button>
-        <button class="btn primary" value="share">Compartilhar</button>
+        <button class="btn primary" value="share">${currentId ? "Mudar tela" : "Compartilhar"}</button>
       </div>
     </form>`;
 
@@ -46,9 +47,19 @@ export async function selectSource(): Promise<CaptureSource | undefined> {
     }
     if (group.childElementCount) select.append(group);
   }
+  if (currentId) {
+    select.value = currentId;
+    const confirm = picker.querySelector<HTMLButtonElement>('button[value="share"]')!;
+    const sync = () => { confirm.disabled = !select.value || select.value === currentId; };
+    select.onchange = sync;
+    sync();
+  }
   document.body.append(picker);
   return new Promise((resolve) => {
+    const cancel = () => picker.close("cancel");
+    signal?.addEventListener("abort", cancel, { once: true });
     picker.addEventListener("close", () => {
+      signal?.removeEventListener("abort", cancel);
       const selection = picker.returnValue === "share" ? sources.find(({ id }) => id === select.value) : undefined;
       picker.remove();
       resolve(selection);
@@ -59,19 +70,21 @@ export async function selectSource(): Promise<CaptureSource | undefined> {
 
 export type NativeSession = {
   stream: MediaStream;
+  switchSource(source: CaptureSource): Promise<void>;
   setProfile(profile: Profile): void;
   setBorder(visible: boolean): Promise<boolean>;
   stop(): void;
 };
 
-export type AudioStatus = "monitor" | "starting" | "ready" | "shared" | "unavailable";
+export type AudioStatus = "monitor" | "starting" | "ready" | "unavailable";
 
 type NativeMessage =
   | { type: "frame"; width: number; height: number; pixels: Uint8Array }
   | { type: "audio"; pcm: Uint8Array<ArrayBuffer> }
   | { type: "audio-status"; status: AudioStatus }
   | { type: "border"; status: "on" | "off" | "denied" | "failed" }
-  | { type: "end"; reason: string };
+  | { type: "switched" }
+  | { type: "switch-error" | "end"; reason: string };
 
 export function startCapture(
   source: CaptureSource,
@@ -89,13 +102,34 @@ export function startCapture(
   const track = new Track({ kind: "video" });
   track.contentHint = "detail";
   const writer = track.writable.getWriter();
-  const audioTrack = source.kind === "window" && typeof AudioData !== "undefined"
-    ? new Track({ kind: "audio" }) : undefined;
-  const audioWriter = audioTrack?.writable.getWriter();
-  const stream = new MediaStream(audioTrack ? [track, audioTrack] : [track]);
-  if (audioTrack) audioTrack.contentHint = "music";
-  else onAudioStatus(source.kind === "monitor" ? "monitor" : "unavailable");
+  const stream = new MediaStream([track]);
+  const makeAudioTrack = () => new Track({ kind: "audio" });
+  let audioTrack: ReturnType<typeof makeAudioTrack> | undefined;
+  let audioWriter: WritableStreamDefaultWriter<VideoFrame | AudioData> | undefined;
+  let soundEnabled = true;
 
+  function configureAudio(kind: CaptureSource["kind"]) {
+    if (audioTrack) {
+      soundEnabled = audioTrack.enabled;
+      stream.removeTrack(audioTrack);
+      audioTrack.stop();
+      void audioWriter?.abort().catch(() => undefined);
+      audioTrack = undefined;
+      audioWriter = undefined;
+    }
+    if (kind === "monitor" || typeof AudioData === "undefined") {
+      onAudioStatus(kind === "monitor" ? "monitor" : "unavailable");
+      return;
+    }
+    audioTrack = makeAudioTrack();
+    audioTrack.enabled = soundEnabled;
+    audioTrack.contentHint = "music";
+    audioWriter = audioTrack.writable.getWriter();
+    stream.addTrack(audioTrack);
+    onAudioStatus("starting");
+  }
+
+  configureAudio(source.kind);
   return new Promise((resolve, reject) => {
     let port: MessagePort | undefined;
     let firstFrame = true;
@@ -104,6 +138,7 @@ export function startCapture(
     let lastWrite = 0;
     let idleTimer = 0;
     let lastAudioTimestamp = 0;
+    let pendingSource: { source: CaptureSource; resolve(): void; reject(error: Error): void } | undefined;
     let pendingBorder: { resolve(visible: boolean): void; reject(error: Error): void } | undefined;
 
     function stop() {
@@ -113,6 +148,8 @@ export function startCapture(
       window.clearTimeout(timeout);
       window.clearInterval(idleTimer);
       cached?.close();
+      pendingSource?.reject(new Error("A captura foi encerrada."));
+      pendingSource = undefined;
       pendingBorder?.reject(new Error("A captura foi encerrada."));
       pendingBorder = undefined;
       port?.close();
@@ -145,7 +182,8 @@ export function startCapture(
     }
 
     async function writeAudio(pcm: Uint8Array<ArrayBuffer>) {
-      if (!audioWriter) return;
+      const output = audioWriter;
+      if (!output) return;
       const now = Math.round(performance.now() * 1000);
       const expected = lastAudioTimestamp + 10000;
       const timestamp = lastAudioTimestamp && Math.abs(now - expected) < 30000
@@ -160,17 +198,30 @@ export function startCapture(
           timestamp,
           data: pcm,
         });
-        try { await audioWriter.write(audio); }
+        try { await output.write(audio); }
         finally { audio.close(); }
-        if (!closed) port?.postMessage({ type: "pull-audio" });
+        if (!closed && output === audioWriter) port?.postMessage({ type: "pull-audio" });
       } catch {
-        if (!closed) onAudioStatus("unavailable");
+        if (!closed && output === audioWriter) onAudioStatus("unavailable");
       }
     }
 
     async function receive({ data }: MessageEvent<NativeMessage>) {
       if (closed) return;
       if (data.type === "end") return fail(data.reason);
+      if (data.type === "switched" || data.type === "switch-error") {
+        const change = pendingSource;
+        pendingSource = undefined;
+        if (!change) return;
+        if (data.type === "switch-error") return change.reject(new Error(data.reason));
+        cached?.close();
+        cached = undefined;
+        lastAudioTimestamp = 0;
+        configureAudio(change.source.kind);
+        if (audioWriter) port?.postMessage({ type: "pull-audio" });
+        change.resolve();
+        return;
+      }
       if (data.type === "audio") return writeAudio(data.pcm);
       if (data.type === "audio-status") {
         if (audioTrack) onAudioStatus(data.status);
@@ -211,6 +262,14 @@ export function startCapture(
         resolve({
           stream,
           stop,
+          switchSource: (source) => new Promise((resolveSwitch, rejectSwitch) => {
+            if (closed || !port || pendingSource || pendingBorder) {
+              rejectSwitch(new Error("Aguarde a captura ficar disponível."));
+              return;
+            }
+            pendingSource = { source, resolve: resolveSwitch, reject: rejectSwitch };
+            port.postMessage({ type: "switch", source: source.id });
+          }),
           setProfile: ({ height, fps }) => port?.postMessage({ type: "profile", height, fps }),
           setBorder: (visible) => new Promise((resolveBorder, rejectBorder) => {
             if (closed || !port || pendingBorder) {

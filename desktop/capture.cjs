@@ -1,4 +1,4 @@
-const { app, ipcMain, MessageChannelMain, Notification } = require("electron");
+const { app, ipcMain, MessageChannelMain } = require("electron");
 const { execFile, spawn } = require("node:child_process");
 const { join } = require("node:path");
 const { createInterface } = require("node:readline");
@@ -67,23 +67,6 @@ function readAudioPackets(stream, onPacket) {
   });
 }
 
-function warnSharedAudio(window) {
-  if (!Notification.isSupported()) return;
-  const notice = new Notification({
-    title: "DStream · Transmissão sem áudio",
-    body: "O Windows mistura o som de várias janelas. Para retomar o áudio, deixe aberta só a janela transmitida desse aplicativo.",
-    silent: true,
-  });
-  notice.on("click", () => {
-    if (window.isDestroyed()) return;
-    if (window.isMinimized()) window.restore();
-    window.show();
-    window.focus();
-  });
-  notice.show();
-  return notice;
-}
-
 function registerCaptureHandlers(window, appPage) {
   const executable = app.isPackaged
     ? join(process.resourcesPath, "dstream-capture.exe")
@@ -99,6 +82,15 @@ function registerCaptureHandlers(window, appPage) {
     }
   }
 
+  function closeInput(input) {
+    if (!input) return;
+    clearTimeout(input.timeout);
+    input.child.stdin.destroy();
+    input.child.kill();
+    input.audio?.stdin.destroy();
+    input.audio?.kill();
+  }
+
   function stop(session, reason) {
     if (active !== session) return;
     active = undefined;
@@ -107,12 +99,8 @@ function registerCaptureHandlers(window, appPage) {
     }
     if (reason) session.port.postMessage({ type: "end", reason });
     session.port.close();
-    session.child.stdin.destroy();
-    session.child.kill();
-    clearTimeout(session.noticeTimer);
-    session.notice?.close();
-    session.audio?.stdin.destroy();
-    session.audio?.kill();
+    closeInput(session.current);
+    closeInput(session.pending);
   }
 
   ipcMain.handle("capture:list", async (event) => {
@@ -143,83 +131,141 @@ function registerCaptureHandlers(window, appPage) {
     }
     sourceIds.clear();
 
-    const child = spawn(executable, ["run", source, String(height), String(fps)], {
-      windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
-    });
-    const audio = source.startsWith("w:") ? spawn(executable, ["audio", source], {
-      windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
-    }) : undefined;
     const { port1, port2 } = new MessageChannelMain();
-    const state = { request, child, audio, port: port1, requested: false, audioRequested: false, borderPending: false };
+    const state = { request, port: port1, requested: false, borderVisible: true, height, fps };
     active = state;
     event.sender.backgroundThrottling = false;
-    let diagnostic = "";
-    const messages = createInterface({ input: child.stderr, crlfDelay: Infinity });
-    messages.on("line", (line) => {
-      const result = /^BORDER (on|off|denied|failed)$/.exec(line);
-      if (!result) {
-        diagnostic = (diagnostic + line + "\n").slice(0, 500);
-      } else if (active === state && state.borderPending) {
-        state.borderPending = false;
-        port1.postMessage({ type: "border", status: result[1] });
-      }
-    });
-    child.on("error", () => stop(state, "Não foi possível iniciar o capturador nativo."));
-    child.stdin.on("error", () => stop(state, "A comunicação com o capturador nativo foi interrompida."));
-    child.on("close", (code) => {
-      stop(state, code === 0 ? "A fonte de vídeo foi encerrada." :
-        diagnostic.trim() || "O Windows encerrou a captura da fonte selecionada.");
-    });
-    readFrames(child.stdout, (frame) => {
-      if (active !== state || !state.requested) return;
-      state.requested = false;
-      port1.postMessage(frame);
-    }, (reason) => stop(state, reason));
 
-    if (audio) {
+    function startAudio(input) {
+      if (!input.source.startsWith("w:")) return;
+      const audio = spawn(executable, ["audio", input.source], {
+        windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+      });
+      input.audio = audio;
+      const report = (status) => {
+        if (active === state && state.current === input) port1.postMessage({ type: "audio-status", status });
+      };
       const audioMessages = createInterface({ input: audio.stderr, crlfDelay: Infinity });
       audioMessages.on("line", (line) => {
-        const match = /^AUDIO (ready|shared|unavailable)$/.exec(line);
-        if (active === state && match) {
-          const status = match[1];
-          port1.postMessage({ type: "audio-status", status });
-          clearTimeout(state.noticeTimer);
-          state.notice?.close();
-          state.notice = undefined;
-          if (status === "shared") {
-            // Pause immediately, but don't notify for a transient popup.
-            state.noticeTimer = setTimeout(() => {
-              if (active === state) state.notice = warnSharedAudio(window);
-            }, 750);
-          }
-        }
+        const match = /^AUDIO (ready|unavailable)$/.exec(line);
+        if (match) report(match[1]);
       });
-      const reportAudioUnavailable = () => {
-        clearTimeout(state.noticeTimer);
-        state.notice?.close();
-        if (active === state) port1.postMessage({ type: "audio-status", status: "unavailable" });
-      };
-      audio.on("error", reportAudioUnavailable);
-      audio.on("close", reportAudioUnavailable);
+      audio.on("error", () => report("unavailable"));
+      audio.on("close", () => report("unavailable"));
       readAudioPackets(audio.stdout, (pcm) => {
-        if (active !== state || !state.audioRequested) return;
-        state.audioRequested = false;
+        if (active !== state || state.current !== input || !input.audioRequested) return;
+        input.audioRequested = false;
         port1.postMessage({ type: "audio", pcm });
       });
     }
 
+    // Switch only at a frame boundary. Keep serving the old source until the
+    // replacement has a complete frame and the renderer can consume it.
+    function commitSwitch() {
+      const next = state.pending;
+      if (!next?.frame || next.borderPending || !state.requested) return false;
+      const previous = state.current;
+      state.current = next;
+      state.pending = undefined;
+      state.requested = false;
+      clearTimeout(next.timeout);
+      closeInput(previous);
+      port1.postMessage({ type: "switched" });
+      port1.postMessage(next.frame);
+      next.frame = undefined;
+      startAudio(next);
+      return true;
+    }
+
+    function openVideo(id, switching) {
+      const child = spawn(executable, ["run", id, String(state.height), String(state.fps)], {
+        windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+      });
+      const input = { source: id, child, borderPending: false, audioRequested: false };
+      function fail(reason) {
+        if (active !== state) return;
+        if (state.current === input) return stop(state, reason);
+        if (state.pending !== input) return;
+        state.pending = undefined;
+        closeInput(input);
+        port1.postMessage({ type: "switch-error", reason });
+      }
+
+      let diagnostic = "";
+      const messages = createInterface({ input: child.stderr, crlfDelay: Infinity });
+      messages.on("line", (line) => {
+        const result = /^BORDER (on|off|denied|failed)$/.exec(line);
+        if (!result) {
+          diagnostic = (diagnostic + line + "\n").slice(0, 500);
+        } else if (active === state && input.borderPending) {
+          input.borderPending = false;
+          const status = result[1];
+          if (state.pending === input) {
+            if (status !== "off") return fail("O Windows não permitiu manter a borda desativada.");
+            commitSwitch();
+          } else if (state.current === input) {
+            if (status === "on" || status === "off") state.borderVisible = status === "on";
+            port1.postMessage({ type: "border", status });
+          }
+        }
+      });
+      child.on("error", () => fail("Não foi possível iniciar o capturador nativo."));
+      child.stdin.on("error", () => fail("A comunicação com o capturador nativo foi interrompida."));
+      child.on("close", (code) => {
+        fail(code === 0 ? "A fonte de vídeo foi encerrada." :
+          diagnostic.trim() || "O Windows encerrou a captura da fonte selecionada.");
+      });
+      readFrames(child.stdout, (frame) => {
+        if (active !== state) return;
+        if (state.pending === input) {
+          input.frame = frame;
+          commitSwitch();
+        } else if (state.current === input && state.requested) {
+          state.requested = false;
+          port1.postMessage(frame);
+        }
+      }, fail);
+
+      if (switching) {
+        state.pending = input;
+        input.timeout = setTimeout(() => fail("A nova fonte não respondeu a tempo."), 8000);
+        if (!state.borderVisible) {
+          input.borderPending = true;
+          child.stdin.write("border off\n");
+        }
+        child.stdin.write("frame\n");
+      } else {
+        state.current = input;
+        startAudio(input);
+      }
+    }
+
+    openVideo(source, false);
     port1.on("message", ({ data }) => {
       if (active !== state || !data) return;
+      const input = state.current;
       if (data.type === "pull" && !state.requested) {
         state.requested = true;
-        child.stdin.write("frame\n");
-      } else if (audio && data.type === "pull-audio") {
-        state.audioRequested = true;
+        if (!commitSwitch()) input.child.stdin.write("frame\n");
+      } else if (data.type === "switch") {
+        if (state.pending || input.borderPending || !sourceIds.has(data.source)) {
+          port1.postMessage({ type: "switch-error", reason: "A nova fonte está indisponível." });
+          return;
+        }
+        sourceIds.clear();
+        openVideo(data.source, true);
+      } else if (input.audio && data.type === "pull-audio") {
+        input.audioRequested = true;
       } else if (data.type === "profile" && isProfile(data.height, data.fps)) {
-        child.stdin.write(`profile ${data.height} ${data.fps}\n`);
-      } else if (data.type === "border" && typeof data.visible === "boolean" && !state.borderPending) {
-        state.borderPending = true;
-        child.stdin.write(data.visible ? "border on\n" : "border off\n");
+        state.height = data.height;
+        state.fps = data.fps;
+        const profile = `profile ${data.height} ${data.fps}\n`;
+        input.child.stdin.write(profile);
+        state.pending?.child.stdin.write(profile);
+      } else if (data.type === "border" && typeof data.visible === "boolean" && !input.borderPending) {
+        if (state.pending) return port1.postMessage({ type: "border", status: "failed" });
+        input.borderPending = true;
+        input.child.stdin.write(data.visible ? "border on\n" : "border off\n");
       }
     });
     port1.on("close", () => stop(state));

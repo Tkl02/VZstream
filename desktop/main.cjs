@@ -1,4 +1,4 @@
-const { app, autoUpdater, BrowserWindow, Menu, net, protocol, session, Tray } = require("electron");
+const { app, autoUpdater, BrowserWindow, ipcMain, Menu, net, protocol, session, Tray } = require("electron");
 const { join } = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { registerCaptureHandlers } = require("./capture.cjs");
@@ -58,6 +58,11 @@ app.whenReady().then(async () => {
   const isBroadcasting = registerCaptureHandlers(window, appPage);
   registerSignalingHandler(window, appPage);
   const updates = process.platform === "win32" ? configureUpdates(window, isBroadcasting) : undefined;
+  ipcMain.on("updates:check", (event) => {
+    if (window.isDestroyed() || event.sender !== window.webContents ||
+        event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url !== appPage) return;
+    void updates?.check(true);
+  });
   if (process.platform === "win32") {
     const tray = new Tray(icon);
     const showWindow = () => {

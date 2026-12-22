@@ -1,6 +1,7 @@
 import "./style.css";
 import logo from "./assets/dstream-logo.png";
 import logIn from "lucide/icons/log-in.svg?raw";
+import switchCamera from "lucide/icons/switch-camera.svg?raw";
 import monitor from "lucide/icons/monitor.svg?raw";
 import arrow from "lucide/icons/arrow-right.svg?raw";
 import back from "lucide/icons/arrow-left.svg?raw";
@@ -14,13 +15,18 @@ import signal from "lucide/icons/signal.svg?raw";
 import chevron from "lucide/icons/chevron-right.svg?raw";
 import users from "lucide/icons/users.svg?raw";
 import hash from "lucide/icons/hash.svg?raw";
+import check from "lucide/icons/check.svg?raw";
+import download from "lucide/icons/download.svg?raw";
+import refresh from "lucide/icons/refresh-cw.svg?raw";
+import { version as buildVersion } from "../package.json";
 import { DirectRoom, bitrate, initialProfile, type Profile } from "./stream";
-import { selectSource, startCapture, type AudioStatus, type NativeSession } from "./capture";
+import { selectSource, startCapture, type CaptureSource, type AudioStatus, type NativeSession } from "./capture";
 import { fitViewerVideo } from "./video-layout";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 let room: DirectRoom | undefined;
 let capture: NativeSession | undefined;
+let studioLifetime: AbortController | undefined;
 let audioStatus: AudioStatus = "starting";
 let startedAt = 0;
 let viewTimer = 0;
@@ -42,6 +48,41 @@ const resolutionOptions = [480, 720, 1080, 1440] as const;
 const resolutionLabel = (height: Profile["height"]) => height === 1440 ? "QHD (1440p)" : `${height}p`;
 const profileLabel = ({ height, fps }: Profile) => `${resolutionLabel(height)} · ${fps} fps`;
 
+type UpdateStatus = "checking" | "current" | "available" | "unknown";
+declare global {
+  interface Window {
+    dstreamUpdates?: {
+      check(): void;
+      onStatus(listener: (state: { status: UpdateStatus; busy: boolean; version: string }) => void): void;
+    };
+  }
+}
+
+const versionButton = document.createElement("button");
+versionButton.type = "button";
+versionButton.className = "version-button";
+versionButton.id = "app-version";
+versionButton.onclick = () => window.dstreamUpdates?.check();
+
+function showVersion(status: UpdateStatus, busy: boolean, version: string) {
+  const messages = {
+    checking: "Verificando atualizações…",
+    current: "Versão atualizada. Clique para verificar novamente.",
+    available: "Atualização disponível. Clique para ver a nova versão.",
+    unknown: busy ? "Verificação de atualizações indisponível." : "Não foi possível verificar a versão. Clique para tentar novamente.",
+  };
+  const icon = status === "current" ? check : status === "available" ? download : refresh;
+  versionButton.dataset.status = status;
+  versionButton.disabled = busy;
+  versionButton.innerHTML = icon;
+  versionButton.append("v" + version);
+  versionButton.title = messages[status];
+  versionButton.setAttribute("aria-label", "DStream " + version + ". " + messages[status]);
+}
+
+showVersion("unknown", true, buildVersion);
+window.dstreamUpdates?.onStatus(({ status, busy, version }) => showVersion(status, busy, version));
+
 function layout(section: string, content: string, note: string, status: string, centered = false) {
   app.innerHTML = `
     <div class="shell">
@@ -56,6 +97,8 @@ function layout(section: string, content: string, note: string, status: string, 
 
 function cleanup() {
   attempt++;
+  studioLifetime?.abort();
+  studioLifetime = undefined;
   const activeRoom = room;
   room = undefined;
   activeRoom?.close();
@@ -104,6 +147,7 @@ function home(message = "") {
     </section>
     <p class="notice" id="home-message" role="status"></p>
   `, "Só entra na sala quem tem o convite.", "Disponível", true);
+  app.querySelector(".footer")!.append(versionButton);
   setText("home-message", message);
   el("join-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -138,7 +182,7 @@ async function start() {
       return;
     }
     capture = session;
-    present(session.stream, selected.name, address);
+    present(session.stream, selected, address);
   } catch (error) {
     if (generation === attempt) home(error instanceof Error ? error.message : "A captura falhou.");
   } finally {
@@ -146,7 +190,7 @@ async function start() {
   }
 }
 
-function present(source: MediaStream, sourceName: string, address: string) {
+function present(source: MediaStream, selected: CaptureSource, address: string) {
   let invite = "";
   current = initialProfile;
   auto = true;
@@ -174,9 +218,6 @@ function present(source: MediaStream, sourceName: string, address: string) {
           <span id="audio-icon"></span><div><strong id="audio-label">Áudio da transmissão</strong><small id="audio-state" role="status"></small></div>
           <input id="stream-audio" type="checkbox" aria-labelledby="audio-label" aria-describedby="audio-state" />
         </label>
-        <p class="audio-warning" id="audio-warning" role="alert" hidden>
-          O Windows mistura o som de várias janelas. Para retomar o áudio, deixe aberta só a janela transmitida desse aplicativo. No navegador, você pode manter várias guias nela.
-        </p>
         <button class="setting quality-trigger" id="open-quality" type="button" aria-haspopup="dialog" aria-controls="quality-popup">
           ${signal}<div><strong>Qualidade de vídeo</strong><small id="active-quality">Automática · 720p · 30 fps</small></div>${chevron}
         </button>
@@ -184,6 +225,9 @@ function present(source: MediaStream, sourceName: string, address: string) {
           ${monitor}<div><strong id="border-label">Janela de stream</strong><small id="border-state" role="status">Borda amarela ativa</small></div>
           <input id="stream-border" type="checkbox" checked aria-labelledby="border-label" aria-describedby="border-state" />
         </label>
+        <button class="setting quality-trigger" id="switch-source" type="button" aria-haspopup="dialog">
+          ${switchCamera}<div><strong>Mudar tela</strong><small>Escolher outro monitor ou janela</small></div>${chevron}
+        </button>
         <p id="studio-message" class="notice" role="status"></p>
         <div class="settings-bottom">
           <div class="spectators">${users} <span id="people">0 de 10 espectadores</span></div>
@@ -218,7 +262,8 @@ function present(source: MediaStream, sourceName: string, address: string) {
     if (preview.videoWidth) setText("capture-size", `${preview.videoWidth} × ${preview.videoHeight}`);
   };
   preview.srcObject = source;
-  setText("source", sourceName);
+  studioLifetime = new AbortController();
+  bindSourcePicker(selected, studioLifetime.signal);
   el("end").onclick = () => home("Transmissão encerrada.");
   el("copy").onclick = async () => {
     try {
@@ -284,16 +329,46 @@ function syncStudioAudio() {
   const messages: Record<AudioStatus, string> = {
     monitor: "Monitor · somente vídeo",
     starting: "Preparando o áudio do Windows…",
-    shared: "Som pausado · somente vídeo",
     unavailable: "Áudio indisponível para esta janela",
-    ready: control.checked ? "Som da janela selecionada" : "Áudio silenciado",
+    ready: control.checked ? "Som do aplicativo" : "Áudio silenciado",
   };
-  el("audio-warning").hidden = audioStatus !== "shared";
   setText("audio-state", messages[audioStatus]);
+}
+
+function bindSourcePicker(initial: CaptureSource, signal: AbortSignal) {
+  const button = el<HTMLButtonElement>("switch-source");
+  const border = el<HTMLInputElement>("stream-border");
+  const quality = el<HTMLButtonElement>("open-quality");
+  let selected = initial;
+  setText("source", selected.name);
+
+  button.onclick = async () => {
+    const session = capture;
+    if (!session || button.disabled) return;
+    button.disabled = border.disabled = quality.disabled = true;
+    setText("studio-message", "");
+    try {
+      const next = await selectSource(selected.id, signal);
+      if (!next || signal.aborted || next.id === selected.id) return;
+      setText("studio-message", "Preparando a nova fonte…");
+      await session.switchSource(next);
+      if (signal.aborted) return;
+      selected = next;
+      setText("source", selected.name);
+      setText("studio-message", "");
+    } catch (error) {
+      if (signal.aborted) return;
+      const message = error instanceof Error ? error.message : "Não foi possível mudar a tela.";
+      setText("studio-message", message + " A fonte anterior continua ao vivo.");
+    } finally {
+      button.disabled = border.disabled = quality.disabled = false;
+    }
+  };
 }
 
 function bindStreamBorder() {
   const checkbox = el<HTMLInputElement>("stream-border");
+  const switchButton = el<HTMLButtonElement>("switch-source");
   let visible = true;
 
   checkbox.onchange = async () => {
@@ -301,7 +376,7 @@ function bindStreamBorder() {
     if (!activeCapture) return;
     const requested = checkbox.checked;
     checkbox.checked = visible;
-    checkbox.disabled = true;
+    switchButton.disabled = checkbox.disabled = true;
     setText("border-state", "Alterando a borda no Windows…");
     try {
       visible = await activeCapture.setBorder(requested);
@@ -310,7 +385,7 @@ function bindStreamBorder() {
       if (checkbox.isConnected) setText("border-state", (error as Error).message);
     } finally {
       checkbox.checked = visible;
-      checkbox.disabled = false;
+      switchButton.disabled = checkbox.disabled = false;
     }
   };
 }

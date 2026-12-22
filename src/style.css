@@ -99,7 +99,6 @@ svg { width: 17px; height: 17px; flex: 0 0 auto; }
 .settings { @apply flex min-h-[415px] flex-col gap-2.5 p-4; }
 .settings h2 { @apply text-[18px] font-bold tracking-tight; }
 .setting { @apply flex items-center gap-3 rounded-xl border border-line bg-[#131914] px-3 py-2.5; }
-.audio-warning { @apply rounded-xl border border-[#69502a] bg-[#302718] px-3 py-2 text-[13px] leading-5 text-[#ffdc9c]; }
 .border-setting:has(input:disabled) { cursor: default; }
 .setting svg { @apply text-muted; }
 .setting strong, .setting small { @apply block; }
@@ -131,6 +130,14 @@ svg { width: 17px; height: 17px; flex: 0 0 auto; }
 .footer { @apply mt-auto flex min-h-[66px] shrink-0 items-center border-t border-line text-xs text-muted; }
 .footer span { @apply inline-flex items-center gap-2; }
 .footer svg { width: 14px; height: 14px; }
+.version-button {
+  @apply ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-line bg-panel px-3 py-1.5 font-mono text-xs font-semibold transition-colors;
+}
+.version-button[data-status="current"] { @apply border-[#70c980] bg-[#16271c] text-[#98e8a6]; }
+.version-button[data-status="available"] { @apply border-[#f57570] bg-[#321d1d] text-[#ffaaa5]; }
+.version-button:enabled:hover { filter: brightness(1.2); }
+.version-button:disabled { opacity: 1; }
+.version-button[data-status="checking"] svg { @apply motion-safe:animate-spin; }
 
 @media (max-width: 650px) {
   .home-card { padding: 18px; }

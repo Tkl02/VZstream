@@ -9,5 +9,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 yuv = "0.8"
 fast_image_resize = "6"
-windows = { version = "0.62.2", features = ["Foundation", "Graphics_Capture", "Security_Authorization_AppCapabilityAccess", "Win32_System_WinRT", "Win32_System_Diagnostics_ToolHelp"] }
+windows = { version = "0.62.2", features = ["Foundation", "Graphics_Capture", "Security_Authorization_AppCapabilityAccess", "Win32_System_WinRT"] }
 wasapi = "0.28"
