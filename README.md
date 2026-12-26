@@ -14,18 +14,18 @@ A codificação dedicada por hardware continua prevista na arquitetura.
 
 ## Executar no Windows 11
 
-Para desenvolver, use Node.js 22.12 ou superior, Rust MSVC e as ferramentas C++ do Visual Studio. Na raiz do projeto, instale as dependências, compile o aplicativo e abra a primeira instância.
+Para desenvolver, use Node.js 22.12 ou superior, Rust MSVC e as ferramentas C++ do Visual Studio. Na raiz do projeto, instale as dependências, compile o aplicativo e abra o DStream.
 
 ```powershell
 npm.cmd ci
 npm.cmd run dev
 ```
 
-Clique em **Transmitir tela**, escolha um monitor ou janela no seletor e clique em **Compartilhar**. Em outro terminal, execute `npm.cmd start` para abrir uma segunda instância sem recompilar. No estúdio, clique em **Copiar convite**. Cole o convite completo na segunda instância e clique em **Entrar**. No estúdio, **Janela de stream** controla a borda amarela da fonte. A borda começa ativa. Para desativá-la durante a live, o app solicita autorização ao Windows. A configuração do sistema fica em **Privacidade e segurança** nas permissões de borda de captura (`ms-settings:privacy-graphicscapturewithoutborder`).
+Clique em **Transmitir tela**, escolha um monitor ou janela no seletor e clique em **Compartilhar**. No estúdio, clique em **Copiar convite**. No PC do espectador, abra o DStream, cole o convite completo e clique em **Entrar**. No estúdio, **Janela de stream** controla a borda amarela da fonte. A borda começa ativa. Para desativá-la durante a live, o app solicita autorização ao Windows. A configuração do sistema fica em **Privacidade e segurança** nas permissões de borda de captura (`ms-settings:privacy-graphicscapturewithoutborder`).
 
 Para trocar de fonte durante a live, abra **Configurações → Mudar tela**, escolha outro monitor ou janela e confirme em **Mudar tela**. A fonte atual continua ao vivo até a nova imagem ficar pronta. Cancelar ou escolher uma janela que foi fechada mantém a transmissão anterior. Os espectadores permanecem conectados com o mesmo convite. A troca preserva a qualidade, a borda e a preferência de mudo. Ao escolher um monitor, o áudio para.
 
-Ao clicar no **X**, a janela é recolhida para a área de notificação do Windows e a transmissão continua. Clique no ícone do DStream para reabrir a janela. Pelo botão direito do mouse, o menu oferece **Abrir DStream** e **Sair do DStream**. Se o ícone estiver oculto, procure-o na seta **˄** da barra de tarefas.
+Abrir o DStream novamente traz a janela existente para a frente e mantém a transmissão ativa. Ao clicar no **X**, a janela é recolhida para a área de notificação do Windows e a transmissão continua. Clique no ícone do DStream para reabrir a janela. Pelo botão direito do mouse, o menu oferece **Abrir DStream** e **Sair do DStream**. Se o ícone estiver oculto, procure-o na seta **˄** da barra de tarefas.
 
 ## Gerar o instalador
 

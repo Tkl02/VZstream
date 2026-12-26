@@ -5,6 +5,11 @@ const { registerCaptureHandlers } = require("./capture.cjs");
 const { registerSignalingHandler } = require("./signaling.cjs");
 const { configureUpdates } = require("./updates.cjs");
 
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+  return;
+}
+
 if (process.platform === "win32") {
   app.setAppUserModelId(app.isPackaged ? "app.dstream.desktop" : process.execPath);
 }
@@ -63,12 +68,16 @@ app.whenReady().then(async () => {
         event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url !== appPage) return;
     void updates?.check(true);
   });
+  const showWindow = () => {
+    if (window.isDestroyed()) return;
+    if (window.isMinimized()) window.restore();
+    window.show();
+    window.focus();
+  };
+  app.on("second-instance", showWindow);
+
   if (process.platform === "win32") {
     const tray = new Tray(icon);
-    const showWindow = () => {
-      if (window.isMinimized()) window.restore();
-      window.show();
-    };
     tray.setToolTip("DStream");
     tray.on("click", showWindow);
     tray.setContextMenu(Menu.buildFromTemplate([

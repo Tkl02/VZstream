@@ -1,7 +1,7 @@
 # DStream — Especificação do protótipo
 
 
-**Situação** A versão 0.2.5 tem captura nativa de vídeo e áudio de aplicativos no Windows 11 e transporte de mídia direto por UDP. O anfitrião inicia a sinalização TLS durante a live e mantém a sala em memória.
+**Situação** A versão 0.2.6 reutiliza a janela aberta ao iniciar o DStream novamente e tem captura nativa de vídeo e áudio de aplicativos no Windows 11 e transporte de mídia direto por UDP. O anfitrião inicia a sinalização TLS durante a live e mantém a sala em memória.
 
 ## 1. Objetivo esperado
 
