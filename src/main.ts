@@ -332,6 +332,7 @@ function present(source: MediaStream, selected: CaptureSource) {
 
   let nextCheck = Date.now() + 4000;
   let stable = 0;
+  let candidate: Profile | undefined;
   viewTimer = window.setInterval(async () => {
     const seconds = Math.floor((Date.now() - startedAt) / 1000);
     setText("elapsed", [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
@@ -340,14 +341,28 @@ function present(source: MediaStream, selected: CaptureSource) {
     nextCheck = Date.now() + 4000;
     const activeRoom = room;
     const estimate = await activeRoom?.availableBitrate();
-    if (activeRoom !== room || !auto || estimate === undefined) return;
+    if (activeRoom !== room || qualityBusy) return;
+    if (!auto || estimate === undefined) {
+      candidate = undefined;
+      stable = 0;
+      return;
+    }
     const target = [...profiles].reverse().find((profile) => estimate >= bitrate(profile)) || profiles[0];
     const difference = bitrate(target) - bitrate(current);
-    if (difference < 0 || (difference > 0 && ++stable >= 3)) {
+    // Ignore brief dips and avoid switching back and forth near a threshold.
+    if (!difference || (difference < 0 && estimate >= bitrate(current) * 0.85)) {
+      candidate = undefined;
+      stable = 0;
+      return;
+    }
+    if (candidate !== target) {
+      candidate = target;
+      stable = 0;
+    }
+    if (++stable >= (difference < 0 ? 2 : 3)) {
       stable = 0;
       await changeProfile(target);
     }
-    if (difference === 0) stable = 0;
   }, 1000);
 }
 
@@ -467,9 +482,9 @@ async function changeProfile(profile: Profile, automatic = auto) {
   const button = el<HTMLButtonElement>("apply-profile");
   button.disabled = true;
   try {
-    capture?.setProfile(profile);
-    await activeRoom.setProfile(profile);
+    await activeRoom.setProfile(profile, automatic);
     if (activeRoom !== room) return false;
+    capture?.setProfile(profile);
     current = profile;
     auto = automatic;
     setText("active-quality", `${auto ? "Automática" : "Manual"} · ${profileLabel(profile)}`);
@@ -539,9 +554,21 @@ function watch(invite: string) {
     full.disabled = false;
     setText("status", "Conectado");
   };
-  video.onresize = () => {
-    if (video.videoWidth) setText("incoming", `${video.videoWidth} × ${video.videoHeight}`);
+  const showSize = (fps?: number) => {
+    if (!video.videoWidth) return;
+    const size = `${video.videoWidth} × ${video.videoHeight}`;
+    setText("incoming", fps === undefined ? size : `${size} · ${fps} fps`);
   };
+  video.onresize = () => showSize();
+  let lastPlayback = video.getVideoPlaybackQuality();
+  viewTimer = window.setInterval(() => {
+    const sample = video.getVideoPlaybackQuality();
+    const elapsed = sample.creationTime - lastPlayback.creationTime;
+    const displayed = sample.totalVideoFrames - sample.droppedVideoFrames;
+    const delta = displayed - (lastPlayback.totalVideoFrames - lastPlayback.droppedVideoFrames);
+    showSize(elapsed > 0 && delta >= 0 ? Math.round(delta * 1000 / elapsed) : undefined);
+    lastPlayback = sample;
+  }, 2000);
   let retries = 0;
   const connect = () => {
     room = new DirectRoom(null, invite, {

@@ -79,7 +79,7 @@ export type NativeSession = {
 export type AudioStatus = "monitor" | "starting" | "ready" | "unavailable";
 
 type NativeMessage =
-  | { type: "frame"; width: number; height: number; pixels: Uint8Array }
+  | { type: "frame"; width: number; height: number; pixels: Uint8Array<ArrayBuffer> }
   | { type: "audio"; pcm: Uint8Array<ArrayBuffer> }
   | { type: "audio-status"; status: AudioStatus }
   | { type: "border"; status: "on" | "off" | "denied" | "failed" }
@@ -241,13 +241,15 @@ export function startCapture(
       }
       if (data.type !== "frame") return;
       try {
-        const frame = new VideoFrame(data.pixels, {
+        const init: VideoFrameBufferInit & { transfer: ArrayBuffer[] } = {
           format: "I420",
+          transfer: [data.pixels.buffer],
           codedWidth: data.width,
           codedHeight: data.height,
           timestamp: Math.round(performance.now() * 1000),
           colorSpace: { matrix: "bt709", primaries: "bt709", transfer: "bt709", fullRange: false },
-        });
+        };
+        const frame = new VideoFrame(data.pixels, init);
         cached?.close();
         cached = frame.clone();
         await write(frame);

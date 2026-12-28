@@ -58,8 +58,7 @@ type Peer = {
   retry?: number;
   restarts: number;
   stable?: number;
-  budget?: number;
-  pendingBudget?: number;
+  lastVideo?: { timestamp: number; bytes: number; frames: number };
   media?: MediaStream;
   audioSender?: RTCRtpSender;
   stopWatching?: () => void;
@@ -167,6 +166,7 @@ export class DirectRoom {
   private deadline: number;
   private messageQueue = Promise.resolve();
   private profile = initialProfile;
+  private automatic = true;
   private audioAvailable = false;
 
   constructor(private source: MediaStream | null, value: string, private callbacks: RoomCallbacks) {
@@ -402,7 +402,7 @@ export class DirectRoom {
         const audio = this.audioAvailable && this.source.getAudioTracks()[0];
         peer.audioSender = connection.addTransceiver(audio || "audio", options).sender;
         preferScreenCodec(video);
-        await this.configureSender(video.sender, peer.budget);
+        await this.configureSender(video.sender);
         await connection.setLocalDescription(await connection.createOffer());
         if (connection.localDescription) {
           noteDescription(peer.local, connection.localDescription);
@@ -461,18 +461,18 @@ export class DirectRoom {
     }
   }
 
-  private async configureSender(sender: RTCRtpSender, budget?: number) {
+  private async configureSender(sender: RTCRtpSender) {
     if (sender.track?.kind !== "video") return;
     const parameters = sender.getParameters();
     if (!parameters.encodings?.length) return;
-    const target = bitrate(this.profile);
-    const cap = Math.max(300_000, Math.min(budget ?? target, target));
-    parameters.degradationPreference = "balanced";
-    parameters.encodings[0].scaleResolutionDownBy = Math.max(1, Math.min(this.profile.height / 360, Math.sqrt(target / cap)));
-    parameters.encodings[0].maxBitrate = Math.round(cap);
-    parameters.encodings[0].maxFramerate = this.profile.fps;
-    // The native capture process also caps the frame dimensions and cadence.
-    await sender.setParameters(parameters).catch(() => undefined);
+    // Capture already fits the source to the profile. Let WebRTC pace each
+    // connection without feeding its own bandwidth estimate back as a cap.
+    parameters.degradationPreference = this.automatic ? "balanced" : "maintain-resolution";
+    const encoding = parameters.encodings[0];
+    encoding.scaleResolutionDownBy = 1;
+    encoding.maxBitrate = bitrate(this.profile) * 2;
+    encoding.maxFramerate = this.profile.fps;
+    await sender.setParameters(parameters);
   }
 
   setAudioAvailable(available: boolean) {
@@ -490,11 +490,27 @@ export class DirectRoom {
     }
   }
 
-  async setProfile(profile: Profile) {
+  async setProfile(profile: Profile, automatic: boolean) {
     if (!this.source) return;
+    const previous = { profile: this.profile, automatic: this.automatic };
     this.profile = profile;
-    await Promise.allSettled([...this.peers.values()].flatMap(peer =>
-      peer.connection.getSenders().map((sender) => this.configureSender(sender, peer.budget))));
+    this.automatic = automatic;
+    const apply = () => Promise.allSettled([...this.peers].map(async ([id, peer]) => {
+      const sender = peer.connection.getSenders().find(s => s.track?.kind === "video");
+      if (!sender) return;
+      try {
+        await this.configureSender(sender);
+      } catch (error) {
+        if (this.peers.get(id) === peer) throw error;
+      }
+    }));
+    const failed = (await apply()).find(result => result.status === "rejected");
+    if (failed) {
+      this.profile = previous.profile;
+      this.automatic = previous.automatic;
+      await apply();
+      throw failed.reason;
+    }
   }
 
   async availableBitrate() {
@@ -510,7 +526,17 @@ export class DirectRoom {
           if (Number.isFinite(stat.jitter)) summary.push("jitter " + Math.round(stat.jitter * 1000) + " ms");
         }
         if (stat.type === "outbound-rtp" && stat.kind === "video" && stat.frameHeight) {
-          summary.push(stat.frameHeight + "p" + (stat.framesPerSecond ? " · " + stat.framesPerSecond + " fps" : ""));
+          const last = peer.lastVideo;
+          const sample = { timestamp: stat.timestamp, bytes: stat.bytesSent, frames: stat.framesEncoded };
+          peer.lastVideo = sample;
+          summary.push(stat.frameHeight + "p");
+          if (last && sample.timestamp > last.timestamp && sample.frames >= last.frames && sample.bytes >= last.bytes) {
+            const seconds = (sample.timestamp - last.timestamp) / 1000;
+            summary.push(Math.round((sample.frames - last.frames) / seconds) + " fps",
+              ((sample.bytes - last.bytes) * 8 / seconds / 1e6).toFixed(1) + " Mbps");
+          }
+          if (stat.qualityLimitationReason === "bandwidth") summary.push("limite de rede");
+          if (stat.qualityLimitationReason === "cpu") summary.push("limite de processamento");
         }
         if (stat.type !== "transport" || !stat.selectedCandidatePairId) return;
         const pair = report.get(stat.selectedCandidatePairId);
@@ -520,18 +546,6 @@ export class DirectRoom {
       this.callbacks.stats?.(id, summary.join(" · "));
       if (estimate <= 0 || !peer.udpReady) return;
       estimates.push(estimate);
-      const last = peer.budget ?? bitrate(this.profile);
-      // Back off quickly. Require two samples before increasing a viewer's allocation.
-      if (estimate > last * 1.15 && !peer.pendingBudget) {
-        peer.pendingBudget = estimate;
-        return;
-      }
-      const next = Math.min(estimate, peer.pendingBudget ?? estimate);
-      peer.pendingBudget = undefined;
-      if (peer.budget && Math.abs(next - last) < last * 0.12) return;
-      peer.budget = next;
-      const sender = peer.connection.getSenders().find(s => s.track?.kind === "video");
-      if (sender) await this.configureSender(sender, next);
     }));
     // The shared capture must have enough pixels for the fastest viewer.
     return estimates.length ? Math.max(...estimates) : undefined;

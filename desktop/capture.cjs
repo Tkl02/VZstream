@@ -7,7 +7,7 @@ const { promisify } = require("node:util");
 const exec = promisify(execFile);
 const isProfile = (height, fps) => [480, 720, 1080, 1440].includes(height) && [30, 60].includes(fps);
 
-function readFrames(stream, onFrame, onError) {
+function readFrames(stream, onHeader, onFrame, onError) {
   const header = Buffer.alloc(8);
   let headerRead = 0;
   let packet;
@@ -31,7 +31,9 @@ function readFrames(stream, onFrame, onError) {
           onError("O capturador retornou um quadro inválido.");
           return;
         }
-        packet = Buffer.alloc(width * height * 3 / 2);
+        onHeader();
+        // Only a fully populated packet is ever exposed to the renderer.
+        packet = Buffer.allocUnsafeSlow(width * height * 3 / 2);
         packetRead = 0;
       }
       const length = Math.min(packet.length - packetRead, chunk.length - offset);
@@ -159,6 +161,17 @@ function registerCaptureHandlers(window, appPage) {
       });
     }
 
+    // Keep one native request ahead of the renderer. Never queue more than
+    // one complete frame if the encoder or the UI stalls.
+    function deliver(input) {
+      if (!input.frame || !state.requested) return;
+      state.requested = false;
+      if (!input.prefetched) input.child.stdin.write("frame\n");
+      input.prefetched = false;
+      port1.postMessage(input.frame);
+      input.frame = undefined;
+    }
+
     // Switch only at a frame boundary. Keep serving the old source until the
     // replacement has a complete frame and the renderer can consume it.
     function commitSwitch() {
@@ -167,12 +180,10 @@ function registerCaptureHandlers(window, appPage) {
       const previous = state.current;
       state.current = next;
       state.pending = undefined;
-      state.requested = false;
       clearTimeout(next.timeout);
       closeInput(previous);
       port1.postMessage({ type: "switched" });
-      port1.postMessage(next.frame);
-      next.frame = undefined;
+      deliver(next);
       startAudio(next);
       return true;
     }
@@ -215,14 +226,19 @@ function registerCaptureHandlers(window, appPage) {
         fail(code === 0 ? "A fonte de vídeo foi encerrada." :
           diagnostic.trim() || "O Windows encerrou a captura da fonte selecionada.");
       });
-      readFrames(child.stdout, (frame) => {
+      readFrames(child.stdout, () => {
+        // Start the next GPU read while the current packet crosses the pipe.
+        if (active !== state || state.current !== input || !state.requested) return;
+        input.prefetched = true;
+        child.stdin.write("frame\n");
+      }, (frame) => {
         if (active !== state) return;
         if (state.pending === input) {
           input.frame = frame;
           commitSwitch();
-        } else if (state.current === input && state.requested) {
-          state.requested = false;
-          port1.postMessage(frame);
+        } else if (state.current === input) {
+          input.frame = frame;
+          deliver(input);
         }
       }, fail);
 
@@ -233,11 +249,11 @@ function registerCaptureHandlers(window, appPage) {
           input.borderPending = true;
           child.stdin.write("border off\n");
         }
-        child.stdin.write("frame\n");
       } else {
         state.current = input;
         startAudio(input);
       }
+      child.stdin.write("frame\n");
     }
 
     openVideo(source, false);
@@ -246,7 +262,7 @@ function registerCaptureHandlers(window, appPage) {
       const input = state.current;
       if (data.type === "pull" && !state.requested) {
         state.requested = true;
-        if (!commitSwitch()) input.child.stdin.write("frame\n");
+        if (!commitSwitch()) deliver(input);
       } else if (data.type === "switch") {
         if (state.pending || input.borderPending || !sourceIds.has(data.source)) {
           port1.postMessage({ type: "switch-error", reason: "A nova fonte está indisponível." });

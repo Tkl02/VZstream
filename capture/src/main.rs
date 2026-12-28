@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::{
     env,
     error::Error,
-    io::{self, BufRead, BufWriter, Write},
+    io::{self, BufRead, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -20,10 +20,12 @@ use std::{
 use windows::{
     Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind},
     Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus,
+    Win32::Graphics::Direct3D11::{D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, ID3D11DeviceContext},
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
 };
 use windows_capture::{
     capture::{Context, GraphicsCaptureApiHandler},
+    d3d11::StagingTexture,
     frame::Frame,
     graphics_capture_api::InternalCaptureControl,
     monitor::Monitor,
@@ -135,6 +137,14 @@ impl Profile {
         };
         let even = |axis: u32| (axis & !1).max(2);
         let (width, height) = (u64::from(width), u64::from(height));
+        // A window border or odd dimension can leave one extra row/column.
+        // Trim at most two edge pixels instead of filtering the entire image.
+        if width <= max_width + 2 && height <= u64::from(self.height) + 2 {
+            return (
+                even(width.min(max_width) as u32),
+                even((height as u32).min(self.height)),
+            );
+        }
         let width_limit = width.min(max_width);
         let height_limit = height.min(u64::from(self.height));
         if width * height_limit <= height * width_limit {
@@ -157,15 +167,119 @@ struct Control {
     sent_height: AtomicU32,
 }
 
+// WGC callbacks can arrive slightly before the ideal 30/60 Hz deadline.
+// Keep the original phase through jitter, but never burst after a stall.
+#[derive(Default)]
+struct FramePacer {
+    deadline: Option<Instant>,
+    profile: u32,
+}
+
+impl FramePacer {
+    fn take(&mut self, now: Instant, packed: u32, requested: &AtomicBool) -> bool {
+        let deadline = self
+            .deadline
+            .filter(|_| packed == self.profile)
+            .unwrap_or(now);
+        if now + Duration::from_millis(2) < deadline || !requested.swap(false, Relaxed) {
+            return false;
+        }
+        let interval = Duration::from_secs(1) / Profile::unpack(packed).fps;
+        self.deadline = Some(if now > deadline + interval / 2 {
+            now + interval
+        } else {
+            deadline + interval
+        });
+        self.profile = packed;
+        true
+    }
+}
+
+// Reuse the staging allocation for the lifetime of a WGC source. The map
+// borrows it exclusively and never outlives the callback on its D3D context.
+struct Readback<'a> {
+    context: &'a ID3D11DeviceContext,
+    staging: &'a mut StagingTexture,
+    mapped: D3D11_MAPPED_SUBRESOURCE,
+}
+
+impl<'a> Readback<'a> {
+    fn copy(frame: &'a Frame, slot: &'a mut Option<StagingTexture>) -> Result<Self> {
+        let desc = frame.desc();
+        if slot.as_ref().is_none_or(|texture| {
+            let old = texture.desc();
+            (old.Width, old.Height, old.Format) != (desc.Width, desc.Height, desc.Format)
+        }) {
+            *slot = Some(StagingTexture::new(
+                frame.device(),
+                desc.Width,
+                desc.Height,
+                desc.Format,
+            )?);
+        }
+        let staging = slot.as_mut().expect("staging texture prepared");
+        let context = frame.device_context();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: staging belongs to the same device and matches the source.
+        // WGC uses a single BGRA8 subresource. Drop unmaps on every return path.
+        unsafe {
+            context.CopyResource(staging.texture(), frame.as_raw_texture());
+            context.Map(staging.texture(), 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        }
+        Ok(Self {
+            context,
+            staging,
+            mapped,
+        })
+    }
+
+    fn pixels(&self) -> &[u8] {
+        let len = self.mapped.RowPitch as usize * self.staging.desc().Height as usize;
+        // SAFETY: Map succeeded and the returned slice borrows the map guard.
+        unsafe { std::slice::from_raw_parts(self.mapped.pData.cast(), len) }
+    }
+}
+
+impl Drop for Readback<'_> {
+    fn drop(&mut self) {
+        unsafe { self.context.Unmap(self.staging.texture(), 0) };
+    }
+}
+
+// A single outstanding write can overlap conversion of the next frame.
+// The writer returns its buffer for reuse and never builds a backlog.
+struct FrameOutput {
+    ready: mpsc::SyncSender<Vec<u8>>,
+    recycled: mpsc::Receiver<Vec<u8>>,
+}
+
+impl FrameOutput {
+    fn new() -> Self {
+        let (ready, frames) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (recycle, recycled) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            for frame in frames {
+                let mut out = io::stdout().lock();
+                if out.write_all(&frame).and_then(|_| out.flush()).is_err() {
+                    std::process::exit(1);
+                }
+                drop(out);
+                let _ = recycle.try_send(frame);
+            }
+        });
+        Self { ready, recycled }
+    }
+}
+
 struct Capture {
     control: Arc<Control>,
-    output: BufWriter<io::Stdout>,
+    output: FrameOutput,
+    staging: Option<StagingTexture>,
     padding: Vec<u8>,
     planar: Vec<u8>,
     resize: Resizer,
     scaled: Option<Image<'static>>,
-    next_frame: Instant,
-    previous_profile: u32,
+    pacer: FramePacer,
 }
 
 impl GraphicsCaptureApiHandler for Capture {
@@ -175,13 +289,13 @@ impl GraphicsCaptureApiHandler for Capture {
     fn new(ctx: Context<Self::Flags>) -> Result<Self> {
         Ok(Self {
             control: ctx.flags,
-            output: BufWriter::new(io::stdout()),
+            output: FrameOutput::new(),
+            staging: None,
             padding: Vec::new(),
             planar: Vec::new(),
             resize: Resizer::new(),
             scaled: None,
-            next_frame: Instant::now(),
-            previous_profile: 0,
+            pacer: FramePacer::default(),
         })
     }
 
@@ -193,28 +307,31 @@ impl GraphicsCaptureApiHandler for Capture {
 
         let now = Instant::now();
         let packed = self.control.profile.load(Relaxed);
-        if (packed == self.previous_profile && now < self.next_frame)
-            || !self.control.requested.swap(false, Relaxed)
-        {
+        if !self.pacer.take(now, packed, &self.control.requested) {
             return Ok(());
         }
 
         let profile = Profile::unpack(packed);
-        let interval = Duration::from_nanos(1_000_000_000 / u64::from(profile.fps));
-        self.next_frame = if packed != self.previous_profile || self.next_frame + interval < now {
-            now + interval
-        } else {
-            self.next_frame + interval
-        };
-        self.previous_profile = packed;
-
         let (width, height) = profile.dimensions(source.0, source.1);
-        let mut buffer = frame.buffer()?;
-        let (pixels, stride) = if (width, height) == source {
-            let stride = buffer.row_pitch();
-            (&*buffer.as_raw_buffer(), stride)
+        let buffer = Readback::copy(frame, &mut self.staging)?;
+        let pitch = buffer.mapped.RowPitch;
+        let (pixels, stride) = if source.0 - width <= 2 && source.1 - height <= 2 {
+            (&buffer.pixels()[..pitch as usize * height as usize], pitch)
         } else {
-            let raw = buffer.as_nopadding_buffer(&mut self.padding);
+            let row = source.0 as usize * 4;
+            let raw = if pitch as usize == row {
+                buffer.pixels()
+            } else {
+                self.padding.resize(row * source.1 as usize, 0);
+                for (dst, src) in self
+                    .padding
+                    .chunks_exact_mut(row)
+                    .zip(buffer.pixels().chunks_exact(pitch as usize))
+                {
+                    dst.copy_from_slice(&src[..row]);
+                }
+                &self.padding
+            };
             let image = ImageRef::new(source.0, source.1, raw, PixelType::U8x4)?;
             if self
                 .scaled
@@ -232,8 +349,11 @@ impl GraphicsCaptureApiHandler for Capture {
         };
 
         let luma = (width * height) as usize;
-        self.planar.resize(luma + luma / 2, 0);
-        let (y, uv) = self.planar.split_at_mut(luma);
+        self.planar.resize(8 + luma + luma / 2, 0);
+        let (header, pixels_out) = self.planar.split_at_mut(8);
+        header[..4].copy_from_slice(&width.to_le_bytes());
+        header[4..].copy_from_slice(&height.to_le_bytes());
+        let (y, uv) = pixels_out.split_at_mut(luma);
         let (u, v) = uv.split_at_mut(luma / 4);
         let mut planes = YuvPlanarImageMut {
             y_plane: BufferStoreMut::Borrowed(y),
@@ -253,12 +373,9 @@ impl GraphicsCaptureApiHandler for Capture {
             YuvStandardMatrix::Bt709,
             YuvConversionMode::Balanced,
         )?;
-        let mut header = [0; 8];
-        header[..4].copy_from_slice(&width.to_le_bytes());
-        header[4..].copy_from_slice(&height.to_le_bytes());
-        self.output.write_all(&header)?;
-        self.output.write_all(&self.planar)?;
-        self.output.flush()?;
+        drop(buffer);
+        self.output.ready.send(std::mem::take(&mut self.planar))?;
+        self.planar = self.output.recycled.try_recv().unwrap_or_default();
         self.control.sent_height.store(profile.height, Relaxed);
         Ok(())
     }
@@ -422,7 +539,35 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::Profile;
+    use super::{AtomicBool, Duration, FramePacer, Instant, Profile, Relaxed};
+
+    #[test]
+    fn handles_callback_jitter_without_losing_frames_or_bursting() {
+        let start = Instant::now();
+        for fps in [30, 60] {
+            let mut pacer = FramePacer::default();
+            let profile = Profile { height: 1440, fps }.pack();
+            let requested = AtomicBool::new(true);
+            let interval = Duration::from_secs(1) / fps;
+            for i in 0..120 {
+                let tick = start + interval * i;
+                if i > 0 {
+                    requested.store(true, Relaxed);
+                    assert!(!pacer.take(tick - interval / 2, profile, &requested));
+                }
+                let jitter = Duration::from_millis(u64::from(i % 2));
+                assert!(pacer.take(tick - jitter, profile, &requested));
+            }
+            let late = start + Duration::from_secs(10);
+            assert!(!pacer.take(late, profile, &requested));
+            requested.store(true, Relaxed);
+            assert!(pacer.take(late, profile, &requested));
+            requested.store(true, Relaxed);
+            assert!(!pacer.take(late + interval / 2, profile, &requested));
+            let changed = Profile { height: 720, fps }.pack();
+            assert!(pacer.take(late + interval / 2, changed, &requested));
+        }
+    }
 
     #[test]
     fn scales_to_the_profile_preserving_aspect_and_even_chroma() {
@@ -453,6 +598,9 @@ mod tests {
         assert_eq!(qhd.dimensions(3840, 2160), (2560, 1440));
         assert_eq!(qhd.dimensions(2560, 1440), (2560, 1440));
         assert_eq!(qhd.dimensions(1920, 1080), (1920, 1080));
+        assert_eq!(qhd.dimensions(2561, 1441), (2560, 1440));
+        assert_eq!(qhd.dimensions(2560, 1442), (2560, 1440));
+        assert_eq!(qhd.dimensions(1921, 1081), (1920, 1080));
         assert_eq!(profile.dimensions(853, 479), (852, 478));
     }
 }

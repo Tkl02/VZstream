@@ -74,6 +74,34 @@ async function smoke(DirectRoom, real, modeTest) {
             const info = [...stats.values()].find(row=>row.type==="outbound-rtp" && row.kind==="video");
             if (!peer.udpReady || !info?.framesEncoded || !video.videoWidth) return error("No decoded frame");
             await host.availableBitrate();
+            if (modeTest === "all" && !real) {
+              try {
+                const sender = peer.connection.getSenders().find(s => s.track?.kind === "video");
+                const originalStats = peer.connection.getStats.bind(peer.connection);
+                // An initial low ICE estimate must not resize a manual profile or
+                // leave a stale bitrate cap behind after a profile change.
+                await host.setProfile({height:1440, fps:60}, false);
+                peer.connection.getStats = async () => new Map([
+                  ["transport", {type:"transport", selectedCandidatePairId:"pair"}],
+                  ["pair", {type:"candidate-pair", availableOutgoingBitrate:400000}],
+                ]);
+                try {
+                  if (await host.availableBitrate() !== 320000) throw Error("Missing test estimate");
+                } finally {
+                  peer.connection.getStats = originalStats;
+                }
+                const manual = sender.getParameters();
+                const enc = manual.encodings[0];
+                if (manual.degradationPreference !== "maintain-resolution" || enc.scaleResolutionDownBy !== 1 ||
+                    enc.maxFramerate !== 60 || enc.maxBitrate < 24000000) throw Error("Manual QHD profile reduced");
+                await host.setProfile({height:720, fps:30}, true);
+                const auto = sender.getParameters();
+                if (auto.degradationPreference !== "balanced" || auto.encodings[0].maxFramerate !== 30 ||
+                    auto.encodings[0].maxBitrate >= enc.maxBitrate) throw Error("Automatic profile not restored");
+              } catch (failure) {
+                return reject(failure);
+              }
+            }
             if (modeTest === "missing") return error("Conexão inesperada");
             if (modeTest === "retry" && offers < 2) return error("ICE restart ausente");
             resolve({offers,seen,width:video.videoWidth,height:video.videoHeight,udp:peer.udpReady,frames:info.framesEncoded});
