@@ -19,9 +19,12 @@ import check from "lucide/icons/check.svg?raw";
 import download from "lucide/icons/download.svg?raw";
 import refresh from "lucide/icons/refresh-cw.svg?raw";
 import { version as buildVersion } from "../package.json";
-import { DirectRoom, bitrate, initialProfile, type Profile } from "./stream";
+import { DirectRoom, initialProfile } from "./stream";
 import { selectSource, startCapture, type CaptureSource, type AudioStatus, type NativeSession } from "./capture";
-import { fitViewerVideo } from "./video-layout";
+import { el, setText } from "./ui/dom";
+import { bindViewerAudio } from "./player/audio";
+import { bindPlayer } from "./player/controls";
+import { bindQualityPicker, profileLabel, qualityDialog } from "./studio/quality";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 let room: DirectRoom | undefined;
@@ -32,23 +35,8 @@ let startedAt = 0;
 let viewTimer = 0;
 let playbackTimer = 0;
 let reconnectTimer = 0;
-let stopVideoLayout: (() => void) | undefined;
-let auto = true;
-let qualityBusy = false;
-let current = initialProfile;
+let stopPlayer: (() => void) | undefined;
 let attempt = 0;
-const profiles: Profile[] = [
-  { height: 480, fps: 30 }, { height: 720, fps: 30 },
-  { height: 720, fps: 60 }, { height: 1080, fps: 30 },
-  { height: 1080, fps: 60 }, { height: 1440, fps: 30 }, { height: 1440, fps: 60 },
-];
-
-const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-const setText = (id: string, text: string) => { el(id).textContent = text; };
-const resolutionOptions = [480, 720, 1080, 1440] as const;
-const resolutionLabel = (height: Profile["height"]) => height === 1440 ? "QHD (1440p)" : `${height}p`;
-const profileLabel = ({ height, fps }: Profile) => `${resolutionLabel(height)} · ${fps} fps`;
-
 type UpdateStatus = "checking" | "current" | "available" | "unknown";
 declare global {
   interface Window {
@@ -108,10 +96,9 @@ function cleanup() {
   window.clearInterval(viewTimer);
   window.clearTimeout(reconnectTimer);
   window.clearTimeout(playbackTimer);
-  stopVideoLayout?.();
-  stopVideoLayout = undefined;
+  stopPlayer?.();
+  stopPlayer = undefined;
   if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
-  qualityBusy = false;
 }
 
 function home(message = "") {
@@ -187,8 +174,6 @@ async function start() {
 
 function present(source: MediaStream, selected: CaptureSource) {
   let invite = "";
-  current = initialProfile;
-  auto = true;
   startedAt = Date.now();
   layout("Estúdio", `
     <div class="view-heading">
@@ -214,7 +199,7 @@ function present(source: MediaStream, selected: CaptureSource) {
           <input id="stream-audio" type="checkbox" aria-labelledby="audio-label" aria-describedby="audio-state" />
         </label>
         <button class="setting quality-trigger" id="open-quality" type="button" aria-haspopup="dialog" aria-controls="quality-popup">
-          ${signal}<div><strong>Qualidade de vídeo</strong><small id="active-quality">Automática · 720p · 30 fps</small></div>${chevron}
+          ${signal}<div><strong>Qualidade de vídeo</strong><small id="active-quality">${profileLabel(initialProfile)}</small></div>${chevron}
         </button>
         <label class="setting border-setting">
           ${monitor}<div><strong id="border-label">Janela de stream</strong><small id="border-state" role="status">Borda amarela ativa</small></div>
@@ -234,27 +219,7 @@ function present(source: MediaStream, selected: CaptureSource) {
         </div>
       </aside>
     </div>
-    <dialog class="source-picker quality-picker" id="quality-popup" aria-labelledby="quality-title">
-      <form id="quality-form">
-        <h2 id="quality-title">Qualidade de vídeo</h2>
-        <label class="switch-row"><span>Modo automático</span><input id="auto" type="checkbox" role="switch" autofocus /></label>
-        <fieldset id="manual">
-          <legend>Resolução</legend>
-          <div class="choices">
-            ${resolutionOptions.map((height) => `<button type="button" data-height="${height}" aria-pressed="false">${resolutionLabel(height)}</button>`).join("")}
-          </div>
-          <p class="choice-label">Taxa de quadros</p>
-          <div class="choices">
-            ${[30, 60].map((fps) => `<button type="button" data-fps="${fps}" aria-pressed="false">${fps} fps</button>`).join("")}
-          </div>
-        </fieldset>
-        <p id="quality-message" class="notice" role="status"></p>
-        <div class="picker-actions">
-          <button id="cancel-quality" class="btn secondary" type="button">Cancelar</button>
-          <button id="apply-profile" class="btn primary" type="submit">Aplicar qualidade</button>
-        </div>
-      </form>
-    </dialog>`, "O convite expira quando você encerra a transmissão.", "Criando sala");
+    ${qualityDialog}`, "O convite expira quando você encerra a transmissão.", "Criando sala");
 
   const preview = el<HTMLVideoElement>("media");
   preview.onresize = () => {
@@ -273,7 +238,14 @@ function present(source: MediaStream, selected: CaptureSource) {
       if (document.getElementById("studio-message")) setText("studio-message", "Não foi possível copiar o convite. Tente novamente.");
     }
   };
-  bindQualityPicker();
+  bindQualityPicker(async profile => {
+    const active = room;
+    if (!active) return false;
+    await active.setProfile(profile);
+    if (active !== room) return false;
+    capture?.setProfile(profile);
+    return true;
+  });
   bindStreamBorder();
   el<HTMLInputElement>("stream-audio").onchange = (event) => {
     const track = source.getAudioTracks()[0];
@@ -331,37 +303,13 @@ function present(source: MediaStream, selected: CaptureSource) {
   syncStudioAudio();
 
   let nextCheck = Date.now() + 4000;
-  let stable = 0;
-  let candidate: Profile | undefined;
-  viewTimer = window.setInterval(async () => {
+  viewTimer = window.setInterval(() => {
     const seconds = Math.floor((Date.now() - startedAt) / 1000);
     setText("elapsed", [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
       .map((unit) => String(unit).padStart(2, "0")).join(":"));
-    if (qualityBusy || Date.now() < nextCheck) return;
-    nextCheck = Date.now() + 4000;
-    const activeRoom = room;
-    const estimate = await activeRoom?.availableBitrate();
-    if (activeRoom !== room || qualityBusy) return;
-    if (!auto || estimate === undefined) {
-      candidate = undefined;
-      stable = 0;
-      return;
-    }
-    const target = [...profiles].reverse().find((profile) => estimate >= bitrate(profile)) || profiles[0];
-    const difference = bitrate(target) - bitrate(current);
-    // Ignore brief dips and avoid switching back and forth near a threshold.
-    if (!difference || (difference < 0 && estimate >= bitrate(current) * 0.85)) {
-      candidate = undefined;
-      stable = 0;
-      return;
-    }
-    if (candidate !== target) {
-      candidate = target;
-      stable = 0;
-    }
-    if (++stable >= (difference < 0 ? 2 : 3)) {
-      stable = 0;
-      await changeProfile(target);
+    if (Date.now() >= nextCheck) {
+      nextCheck = Date.now() + 4000;
+      void room?.refreshStats();
     }
   }, 1000);
 }
@@ -438,70 +386,6 @@ function bindStreamBorder() {
   };
 }
 
-function bindQualityPicker() {
-  const dialog = el<HTMLDialogElement>("quality-popup");
-  const automatic = el<HTMLInputElement>("auto");
-  const manual = el<HTMLFieldSetElement>("manual");
-  const choices = [...manual.querySelectorAll<HTMLButtonElement>(".choices button")];
-  let draft = current;
-
-  function sync() {
-    manual.disabled = automatic.checked;
-    for (const button of choices) {
-      const selected = button.dataset.height === String(draft.height) || button.dataset.fps === String(draft.fps);
-      button.setAttribute("aria-pressed", String(selected));
-    }
-  }
-
-  el("open-quality").onclick = () => {
-    draft = current;
-    automatic.checked = auto;
-    setText("quality-message", "");
-    sync();
-    dialog.showModal();
-  };
-  el("cancel-quality").onclick = () => dialog.close();
-  automatic.onchange = sync;
-  for (const button of choices) {
-    button.onclick = () => {
-      if (button.dataset.height) draft = { ...draft, height: Number(button.dataset.height) as Profile["height"] };
-      if (button.dataset.fps) draft = { ...draft, fps: Number(button.dataset.fps) as Profile["fps"] };
-      sync();
-    };
-  }
-  el<HTMLFormElement>("quality-form").onsubmit = async (event) => {
-    event.preventDefault();
-    if (await changeProfile(automatic.checked ? current : draft, automatic.checked)) dialog.close();
-  };
-}
-
-async function changeProfile(profile: Profile, automatic = auto) {
-  const activeRoom = room;
-  if (!activeRoom || qualityBusy) return false;
-  qualityBusy = true;
-  const button = el<HTMLButtonElement>("apply-profile");
-  button.disabled = true;
-  try {
-    await activeRoom.setProfile(profile, automatic);
-    if (activeRoom !== room) return false;
-    capture?.setProfile(profile);
-    current = profile;
-    auto = automatic;
-    setText("active-quality", `${auto ? "Automática" : "Manual"} · ${profileLabel(profile)}`);
-    setText("studio-message", "");
-    return true;
-  } catch {
-    if (activeRoom === room) {
-      const message = el<HTMLDialogElement>("quality-popup").open ? "quality-message" : "studio-message";
-      setText(message, "A fonte não aceitou este perfil de vídeo.");
-    }
-    return false;
-  } finally {
-    if (activeRoom === room) qualityBusy = false;
-    button.disabled = false;
-  }
-}
-
 function watch(invite: string) {
   layout("Modo espectador", `
     <div class="view-heading">
@@ -530,24 +414,9 @@ function watch(invite: string) {
 
   el("leave").onclick = () => home();
   const video = el<HTMLVideoElement>("media");
-  stopVideoLayout = fitViewerVideo(video);
+  stopPlayer = bindPlayer(video);
   const viewerAudio = bindViewerAudio(video);
-  const player = el("player");
   const full = el<HTMLButtonElement>("fullscreen");
-  player.addEventListener("fullscreenchange", () => {
-    const fullscreen = document.fullscreenElement === player;
-    full.setAttribute("aria-pressed", String(fullscreen));
-    full.querySelector("span")!.textContent = fullscreen ? "Sair da tela cheia" : "Tela cheia";
-  });
-  full.onclick = async () => {
-    setText("player-message", "");
-    try {
-      if (document.fullscreenElement === player) await document.exitFullscreen();
-      else await player.requestFullscreen();
-    } catch {
-      if (player.isConnected) setText("player-message", "Não foi possível mudar o modo de tela cheia.");
-    }
-  };
   video.onplaying = () => {
     window.clearTimeout(playbackTimer);
     el("waiting").hidden = true;
@@ -617,50 +486,5 @@ function watch(invite: string) {
   connect();
 }
 
-function bindViewerAudio(video: HTMLVideoElement) {
-  const mute = el<HTMLButtonElement>("mute-audio");
-  const volume = el<HTMLInputElement>("volume");
-  video.volume = Number(volume.value) / 100;
-
-  let hostAvailable = true;
-  function sync() {
-    const available = hostAvailable && video.srcObject instanceof MediaStream && video.srcObject.getAudioTracks().length > 0;
-    const muted = video.muted || video.volume === 0;
-    mute.disabled = volume.disabled = !available;
-    mute.innerHTML = !available || muted ? volumeOff : volumeOn;
-    mute.setAttribute("aria-label", muted ? "Ativar som" : "Silenciar áudio");
-    setText("viewer-audio-state", available ? (muted ? "Som silenciado" : "Som da transmissão") : "Sem áudio");
-  }
-
-  mute.onclick = () => {
-    if (video.volume === 0) {
-      volume.value = "80";
-      video.volume = 0.8;
-      video.muted = false;
-    } else {
-      video.muted = !video.muted;
-    }
-    sync();
-  };
-  volume.oninput = () => {
-    video.volume = Number(volume.value) / 100;
-    video.muted = video.volume === 0;
-    sync();
-  };
-  return {
-    sync,
-    setAvailable(available: boolean) {
-      hostAvailable = available;
-      sync();
-    },
-  };
-}
-
-window.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && document.fullscreenElement?.id === "player") {
-    event.preventDefault();
-    el<HTMLButtonElement>("fullscreen").click();
-  }
-});
 window.addEventListener("pagehide", cleanup);
 home();

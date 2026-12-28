@@ -19,7 +19,7 @@ Cada espectador recebe vídeo e, quando disponível, áudio diretamente do PC tr
 | Outros aplicativos e microfone | O DStream não abre o microfone. A chamada do Discord e os outros aplicativos em árvores independentes ficam fora da captura ao transmitir o navegador. A reprodução local continua normal. |
 | Entrada e saída | Qualquer pessoa com o convite válido pode entrar enquanto houver vaga. Quem entra vê o ponto atual da live. A saída de um espectador libera sua vaga. O convite perde a validade ao encerrar a transmissão. |
 | Qualidade manual | Oferece 480p, 720p, 1080p e QHD (1440p) a 30 ou 60 FPS no pop-up de qualidade. O capturador preserva o formato da fonte e limita a saída a suas dimensões físicas. A taxa real de quadros também depende da fonte capturada e do PC. |
-| Qualidade automática | Escolhe um perfil inicial e pode ajustar taxa de bits, resolução e FPS durante a live. A adaptação prioriza o atraso e mantém a sessão e o convite ativos. |
+| Qualidade padrão | Cada transmissão começa em 720p a 30 FPS. A opção Padrão restaura essa seleção ao aplicar. |
 | Conexão UDP indisponível | O espectador recebe uma mensagem de falha e pode tentar novamente. A mídia usa uma rota direta por UDP em todas as tentativas. |
 
 ## 3. Arquitetura
@@ -48,7 +48,7 @@ flowchart LR
 ### Processamento de mídia
 
 1. O capturador Rust controla dimensões, proporção e cadência antes de converter para I420. O capturador reutiliza uma textura de leitura Direct3D por fonte e tamanho. A escrita no canal local ocorre em uma thread separada. O Electron antecipa um quadro e suspende novos pedidos enquanto o renderizador estiver ocupado. A captura tolera até 2 ms de adiantamento e reinicia a cadência após pausas longas. Para alinhar uma janela ao formato I420 ou ao limite do perfil, o capturador pode cortar até dois pixels das bordas direita e inferior, preservando os pixels restantes sem interpolação.
-2. O renderizador cria uma trilha com os quadros. O ajuste de perfil altera os limites do capturador e do emissor WebRTC durante a mesma sessão. Cada conexão negocia e codifica via Chromium. O receptor alinha a imagem à grade física do monitor. Em janela, limita a exibição ao tamanho recebido ou ao espaço disponível. Em tela cheia, também amplia o vídeo até a borda permitida pela proporção da fonte.
+2. O renderizador cria uma trilha com os quadros. O ajuste de perfil altera os limites do capturador e do emissor WebRTC durante a mesma sessão. Cada conexão negocia e codifica via Chromium. O receptor alinha a imagem à grade física do monitor. Em janela, limita a exibição ao tamanho recebido ou ao espaço disponível. Em tela cheia, também amplia o vídeo até a borda permitida pela proporção da fonte. Após dois segundos de inatividade em tela cheia, a barra inferior se oculta. Mover o cursor ou usar o teclado volta a exibi-la.
 3. Na próxima etapa, avaliar H.264 por Media Foundation e envio de mídia já codificada via Rust. O objetivo é reduzir cópias e reutilizar a codificação entre espectadores. [Media Foundation em baixa latência](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-low-latency) · [Exemplos do webrtc-rs](https://github.com/webrtc-rs/webrtc/blob/master/examples/README.md)
 4. Ao compartilhar uma janela, o capturador produz PCM estéreo a 48 kHz em blocos de 10 ms. O Electron cria uma faixa de áudio junto à faixa de vídeo e o Chromium negocia a codificação WebRTC, com Opus entre os codecs disponíveis. O espectador tem controle de volume e mudo.
 
@@ -86,7 +86,7 @@ flowchart LR
 - O sinalizador libera a vaga quando a conexão do espectador se encerra. O limite de dez inclui conexões ativas e entradas em negociação.
 - O espectador tenta recuperar quedas anormais de conexão. Quando o anfitrião sai, a sala termina e um novo convite será necessário.
 
-## 5. Sessão, sinalização e qualidade automática
+## 5. Sessão, sinalização e qualidade
 
 ### Dados e protocolo
 
@@ -96,8 +96,8 @@ O aplicativo usa STUN para descoberta de rotas, filtra candidatos ICE e verifica
 
 ### Escolha e ajuste do perfil
 
-- Usar **720p30 como ponto de partida do primeiro ensaio**. Para o modo automático, estimar a capacidade com os sinais de rede disponíveis após conectar. Em caso de congestionamento persistente, reduzir primeiro a taxa de bits e depois baixar o perfil, por exemplo de 60 para 30 FPS ou de 720p para 480p. Subir de novo em etapas após um período estável.
-- Observar número de espectadores, taxa efetiva de envio, perda, RTT e sinais de congestionamento por conexão. Como todos recebem quadros da mesma captura, o ajuste de resolução e FPS afeta todos os espectadores. A captura automática acompanha a maior estimativa de banda. O WebRTC controla a taxa de cada conexão. No modo manual, o emissor prioriza a resolução, com escala 1 e teto de 27,9 Mb/s para QHD60. O automático permite adaptar também a resolução por conexão. A cada quatro segundos, o app avalia a captura compartilhada. Para baixar o perfil, são necessárias duas leituras consecutivas apontando para o mesmo perfil inferior e uma queda de mais de 15% em relação ao limiar atual. Para subir, são necessárias três leituras consecutivas apontando para o mesmo perfil superior. [Estatísticas do WebRTC](https://developer.mozilla.org/en-US/docs/Web/API/RTCStatsReport)
+- Manter o perfil escolhido até o transmissor aplicar outra qualidade. O WebRTC ajusta a taxa de bits por conexão conforme a rede.
+- Observar número de espectadores, taxa efetiva de envio, perda, RTT e sinais de congestionamento por conexão. Como todos recebem quadros da mesma captura, o ajuste de resolução e FPS afeta todos os espectadores. O emissor prioriza a resolução, com escala 1 e teto de 27,9 Mb/s para QHD60. [Estatísticas do WebRTC](https://developer.mozilla.org/en-US/docs/Web/API/RTCStatsReport)
 - Dimensionar a qualidade pelo **upload agregado**. Dez conexões a 3 Mb/s cada consomem aproximadamente 30 Mb/s de vídeo, além de áudio e sobrecarga. O limite de dez espectadores é uma meta de capacidade. A maior combinação de resolução e FPS depende do PC, do conteúdo e das redes envolvidas.
 
 ## 6. Etapas e critérios de validação
@@ -107,7 +107,7 @@ O aplicativo usa STUN para descoberta de rotas, filtra candidatos ICE e verifica
 | 1. Monitor | Compartilhar cada monitor com vídeo e chamada do Discord tocando. | Há somente uma trilha de vídeo. O espectador vê “Sem áudio”. |
 | 2. Áudio de aplicativo | Tocar sons distintos em duas guias do Brave, em uma segunda janela do mesmo processo e em outro aplicativo. Abrir e fechar essa segunda janela durante a live e testar o mudo manual. | O espectador vê apenas a janela selecionada e ouve as duas guias e a segunda janela enquanto aberta. O outro aplicativo fica fora. O som continua sem pausa ou aviso e respeita o mudo manual. |
 | 3. Live entre dois PCs | Executar o aplicativo em desenvolvimento em dois PCs Windows 11, testar 720p30 na rede local e repetir entre redes diferentes com um endereço acessível. Entrar após o início e testar um convite encerrado. | O espectador chega ao ao vivo com áudio e vídeo sincronizados. Um convite encerrado é recusado. As estatísticas confirmam um par ICE direto por UDP, e a sinalização carrega somente mensagens de controle. |
-| 4. Adaptação | Reduzir o upload disponível durante uma live em modo automático e depois restaurá-lo. Exercitar os perfis manuais de 30 e 60 FPS nas resoluções previstas, conforme o hardware. | O perfil automático se ajusta durante a live, sem trocar o convite ou provocar reconexão manual. A fila permanece limitada, e os perfis manuais aplicam os limites selecionados. |
+| 4. Qualidade | Iniciar a transmissão, aplicar QHD60 e voltar ao padrão. Variar a banda disponível. | A sessão começa e volta a 720p30. A variação de banda preserva o perfil escolhido. |
 | 5. Troca de fonte | Conectar um espectador e alternar entre monitor, duas janelas com sons distintos e monitor. Cancelar uma troca e fechar a nova janela antes de confirmar outra. | A imagem e o áudio acompanham a fonte sem reconexão. O convite, a duração, o perfil e o mudo permanecem. Cancelamento e falha preservam a transmissão anterior. |
 | 6. Capacidade e falhas | Conectar dez espectadores em um perfil que caiba no upload, testar uma 11ª entrada, simular redes sem rota direta e encerrar o transmissor abruptamente. | Dez vagas podem ser usadas, a 11ª entrada recebe aviso de sala cheia, a falha de rota direta é visível e a sessão expira após a perda do transmissor. |
 

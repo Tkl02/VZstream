@@ -27,7 +27,7 @@ const signalErrors: Record<string, string> = {
   busy: "O serviço de sinalização está ocupado. Tente novamente.",
 };
 
-export function bitrate(profile: Profile) {
+function bitrate(profile: Profile) {
   const base = { 480: 1_600_000, 720: 3_000_000, 1080: 5_000_000, 1440: 9_000_000 }[profile.height];
   return profile.fps === 60 ? Math.round(base * 1.55) : base;
 }
@@ -166,7 +166,6 @@ export class DirectRoom {
   private deadline: number;
   private messageQueue = Promise.resolve();
   private profile = initialProfile;
-  private automatic = true;
   private audioAvailable = false;
 
   constructor(private source: MediaStream | null, value: string, private callbacks: RoomCallbacks) {
@@ -467,7 +466,7 @@ export class DirectRoom {
     if (!parameters.encodings?.length) return;
     // Capture already fits the source to the profile. Let WebRTC pace each
     // connection without feeding its own bandwidth estimate back as a cap.
-    parameters.degradationPreference = this.automatic ? "balanced" : "maintain-resolution";
+    parameters.degradationPreference = "maintain-resolution";
     const encoding = parameters.encodings[0];
     encoding.scaleResolutionDownBy = 1;
     encoding.maxBitrate = bitrate(this.profile) * 2;
@@ -490,11 +489,10 @@ export class DirectRoom {
     }
   }
 
-  async setProfile(profile: Profile, automatic: boolean) {
+  async setProfile(profile: Profile) {
     if (!this.source) return;
-    const previous = { profile: this.profile, automatic: this.automatic };
+    const previous = this.profile;
     this.profile = profile;
-    this.automatic = automatic;
     const apply = () => Promise.allSettled([...this.peers].map(async ([id, peer]) => {
       const sender = peer.connection.getSenders().find(s => s.track?.kind === "video");
       if (!sender) return;
@@ -506,19 +504,16 @@ export class DirectRoom {
     }));
     const failed = (await apply()).find(result => result.status === "rejected");
     if (failed) {
-      this.profile = previous.profile;
-      this.automatic = previous.automatic;
+      this.profile = previous;
       await apply();
       throw failed.reason;
     }
   }
 
-  async availableBitrate() {
-    const estimates: number[] = [];
+  async refreshStats() {
     await Promise.allSettled([...this.peers].filter(([,p]) => p.udpReady).map(async ([id,peer]) => {
       const report = await peer.connection.getStats();
       if (this.peers.get(id) !== peer) return;
-      let estimate = 0;
       const summary: string[] = [];
       report.forEach(stat => {
         if (stat.type === "remote-inbound-rtp" && stat.kind === "video") {
@@ -541,13 +536,8 @@ export class DirectRoom {
         if (stat.type !== "transport" || !stat.selectedCandidatePairId) return;
         const pair = report.get(stat.selectedCandidatePairId);
         if (Number.isFinite(pair?.currentRoundTripTime)) summary.push("RTT " + Math.round(pair.currentRoundTripTime * 1000) + " ms");
-        if (Number.isFinite(pair?.availableOutgoingBitrate)) estimate = pair.availableOutgoingBitrate * 0.8;
       });
       this.callbacks.stats?.(id, summary.join(" · "));
-      if (estimate <= 0 || !peer.udpReady) return;
-      estimates.push(estimate);
     }));
-    // The shared capture must have enough pixels for the fastest viewer.
-    return estimates.length ? Math.max(...estimates) : undefined;
   }
 }

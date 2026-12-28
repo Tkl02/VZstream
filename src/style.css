@@ -87,6 +87,8 @@ svg { width: 17px; height: 17px; flex: 0 0 auto; }
 .player:fullscreen .panel-bottom {
   @apply absolute inset-x-0 bottom-0 z-10 bg-[#101511dd];
 }
+.player:fullscreen.controls-hidden { cursor: none; }
+.player:fullscreen.controls-hidden .panel-bottom { opacity: 0; pointer-events: none; }
 .player-message { @apply px-4 pb-3; }
 .panel-bottom { @apply flex min-h-[49px] justify-between gap-3 px-4 py-2 text-xs; }
 .stats, .spectators { @apply flex flex-wrap items-center gap-2.5; }
@@ -107,11 +109,8 @@ svg { width: 17px; height: 17px; flex: 0 0 auto; }
 .border-setting { @apply cursor-pointer; }
 .border-setting div { @apply min-w-0 flex-1; }
 .border-setting input { @apply size-4 shrink-0 accent-accent; }
-.quality-picker .switch-row { @apply mt-4 mb-4 flex items-center justify-between; }
-.switch-row { @apply flex items-center justify-between gap-2 text-sm; }
-.switch-row input { @apply size-4 accent-accent; }
+#default-quality { @apply my-4 w-full; }
 .quality-picker fieldset { @apply min-w-0; }
-.quality-picker fieldset:disabled { @apply opacity-45; }
 .quality-picker legend, .quality-picker .choice-label { @apply mb-0 pb-1.5 text-sm text-muted; }
 .choice-label { @apply mt-2; }
 .choices { @apply flex gap-1.5; }
