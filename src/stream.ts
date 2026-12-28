@@ -48,6 +48,11 @@ interface RoomCallbacks {
 type Peer = {
   connection: RTCPeerConnection;
   pendingIce: RTCIceCandidateInit[];
+  local: Routes;
+  remote: Routes;
+  rejected: number;
+  stunCode?: number;
+  onAnswer?: () => void;
   timeout: number;
   udpReady: boolean;
   retry?: number;
@@ -59,6 +64,72 @@ type Peer = {
   audioSender?: RTCRtpSender;
   stopWatching?: () => void;
 };
+
+// Store only route kinds and error codes. ICE strings, addresses and credentials
+// must never appear in a status message or diagnostic report.
+type Routes = { udp: boolean; mapped: boolean };
+
+function noteRoute(routes: Routes, value?: string) {
+  if (!value || !isDirectUdpCandidate(value)) return;
+  routes.udp = true;
+  if (/\styp\ssrflx(?:\s|$)/i.test(value)) routes.mapped = true;
+}
+
+function noteDescription(routes: Routes, description: RTCSessionDescriptionInit) {
+  for (const line of description.sdp?.split(/\r?\n/) ?? []) {
+    if (line.startsWith("a=candidate:")) noteRoute(routes, line.slice(2));
+  }
+}
+
+// Include only numeric connectivity checks from the current generation.
+async function checks(connection: RTCPeerConnection) {
+  try {
+    const stats = await Promise.race([
+      connection.getStats(),
+      new Promise<undefined>(resolve => window.setTimeout(resolve, 350)),
+    ]);
+    if (!stats) return "";
+    let sent = 0, received = 0, replies = 0, pairs = 0;
+    stats.forEach(row => {
+      if (row.type !== "candidate-pair") return;
+      pairs++;
+      sent += row.requestsSent ?? 0;
+      received += row.requestsReceived ?? 0;
+      replies += row.responsesReceived ?? 0;
+    });
+    return pairs ? " · testes enviados " + sent + ", recebidos " + received + ", respostas " + replies : "";
+  } catch { return ""; }
+}
+
+function explainFailure(peer: Peer, host: boolean, counts: string) {
+  const pc = peer.connection;
+  const label = (routes: Routes) => routes.mapped ? "STUN" : routes.udp ? "UDP" : "nenhuma";
+  const context = [
+    "local " + label(peer.local), "remota " + label(peer.remote),
+    "ICE " + pc.iceConnectionState,
+    ...(peer.stunCode && !peer.local.mapped ? ["STUN " + peer.stunCode] : []),
+    ...(peer.rejected ? ["recusadas " + peer.rejected] : []),
+  ].join(" · ");
+  let cause: string;
+  if (!pc.remoteDescription) {
+    cause = host ? "A resposta do espectador não chegou." : "A oferta do transmissor não chegou.";
+  } else if (pc.signalingState !== "stable") {
+    cause = "A renegociação da conexão não foi concluída.";
+  } else if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
+    cause = "Há uma rota ICE, mas o canal de mídia seguro por UDP não foi confirmado.";
+  } else if (!peer.local.udp) {
+    cause = "Este PC não anunciou nenhuma rota UDP.";
+  } else if (!peer.remote.udp) {
+    cause = "Nenhuma rota UDP do outro PC foi aceita.";
+  } else if (!peer.local.mapped && peer.stunCode) {
+    cause = "O STUN falhou neste PC e nenhuma rota direta conectou.";
+  } else if (!peer.local.mapped || !peer.remote.mapped) {
+    cause = "Sem conexão direta. Faltou uma rota STUN em pelo menos um PC.";
+  } else {
+    cause = "Ambos anunciaram rotas STUN, mas o UDP direto não conectou. Teste outra rede em um dos PCs.";
+  }
+  return cause + " [" + context + counts + "]";
+}
 
 function isDirectUdpCandidate(candidate: string) {
   return /^candidate:\S+\s+\d+\s+udp\s+\d+\s+\S+\s+\d+\s+typ\s+(host|srflx|prflx)(?:\s|$)/i.test(candidate);
@@ -176,6 +247,7 @@ export class DirectRoom {
     peer.stopWatching?.();
     peer.connection.onconnectionstatechange = null;
     peer.connection.onicecandidate = null;
+    peer.connection.onicecandidateerror = null;
     peer.connection.ontrack = null;
     peer.connection.close();
     this.updateCount();
@@ -189,13 +261,23 @@ export class DirectRoom {
 
   private createPeer(id: string) {
     const connection = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }], iceTransportPolicy: "all", bundlePolicy: "max-bundle" });
-    const directFailure = () => this.source
-      ? this.remove(id)
-      : this.fail("A rede não permitiu uma conexão P2P por UDP. O DStream não usa retransmissão.");
+    const directFailure = async () => {
+      if (this.peers.get(id) !== peer) return;
+      const counts = await checks(connection);
+      if (this.peers.get(id) !== peer || peer.udpReady) return;
+      const reason = explainFailure(peer, !!this.source, counts);
+      if (this.source) {
+        this.callbacks.warning?.(reason);
+        this.remove(id);
+      } else this.fail(reason);
+    };
     const peer: Peer = {
+      local: {udp:false,mapped:false},
+      remote: {udp:false,mapped:false},
+      rejected: 0,
       connection,
       pendingIce: [],
-      timeout: window.setTimeout(directFailure, 16000),
+      timeout: window.setTimeout(directFailure, this.source ? 20000 : 23000),
       udpReady: false, restarts: 0,
     };
     this.peers.set(id, peer);
@@ -213,7 +295,9 @@ export class DirectRoom {
 
       const pairs = [...transports].map(ice => ice.getSelectedCandidatePair());
       if (pairs.some(pair => pair && (!isDirectUdpEndpoint(pair.local) || !isDirectUdpEndpoint(pair.remote)))) {
-        directFailure();
+        // Refuse an unverified path immediately, even after a selected-pair change.
+        if (this.source) this.kick(id);
+        else this.fail("A rota selecionada não é UDP direto. Conexão encerrada.");
         return;
       }
       if (!pairs.length || pairs.some(pair => !pair) || peer.udpReady) return;
@@ -231,10 +315,38 @@ export class DirectRoom {
     peer.stopWatching = () => {
       for (const ice of transports) ice.removeEventListener("selectedcandidatepairchange", verifyUdp);
     };
+    connection.onicecandidateerror = event => {
+      peer.stunCode = event.errorCode;
+    };
     connection.onicecandidate = ({ candidate }) => {
       if (candidate && isDirectUdpCandidate(candidate.candidate)) {
+        noteRoute(peer.local, candidate.candidate);
         this.send({ type: "ice", peer: id, data: candidate.toJSON() });
       }
+    };
+    const scheduleRestart = (delay: number) => {
+      if (!this.source || peer.restarts >= 2 || peer.udpReady) return;
+      window.clearTimeout(peer.retry);
+      peer.retry = window.setTimeout(async () => {
+        if (this.peers.get(id) !== peer || peer.udpReady || connection.signalingState !== "stable" ||
+            !connection.remoteDescription || ["connected", "completed"].includes(connection.iceConnectionState)) return;
+        peer.restarts++;
+        this.callbacks.stats?.(id, "Tentando uma nova rota UDP…");
+        try {
+          const offer = await connection.createOffer({iceRestart:true});
+          if (this.peers.get(id) !== peer || peer.udpReady) return;
+          await connection.setLocalDescription(offer);
+          if (connection.localDescription && this.peers.get(id) === peer) {
+            noteDescription(peer.local, connection.localDescription);
+            this.send({type:"offer", peer:id, data:udpDescription(connection.localDescription)});
+          }
+        } catch { directFailure(); }
+      }, delay);
+    };
+    // A stalled initial ICE check need not emit "failed" before the app deadline.
+    // Retry after an answer, and keep a hard deadline across state changes.
+    peer.onAnswer = () => {
+      if (!peer.restarts) scheduleRestart(8000);
     };
     connection.onconnectionstatechange = () => {
       switch (connection.connectionState) {
@@ -243,25 +355,14 @@ export class DirectRoom {
           break;
         case "failed":
         case "disconnected":
-          peer.udpReady = false;
-          this.updateCount();
-          window.clearTimeout(peer.stable);
-          window.clearTimeout(peer.timeout);
-          peer.timeout = window.setTimeout(directFailure, this.source ? 14000 : 17000);
-          if (!this.source) this.callbacks.warning?.("Recuperando conexão direta…");
-          if (this.source && peer.restarts < 2) {
-            window.clearTimeout(peer.retry);
-            peer.retry = window.setTimeout(async () => {
-              if (this.peers.get(id) !== peer || connection.signalingState !== "stable" || peer.udpReady) return;
-              peer.restarts++;
-              try {
-                await connection.setLocalDescription(await connection.createOffer({iceRestart:true}));
-                if (connection.localDescription && this.peers.get(id) === peer) {
-                  this.send({ type:"offer", peer:id, data:udpDescription(connection.localDescription) });
-                }
-              } catch { if (this.peers.get(id) === peer) directFailure(); }
-            }, connection.connectionState === "failed" ? 100 : 1500);
+          if (peer.udpReady) {
+            peer.udpReady = false;
+            this.updateCount();
+            window.clearTimeout(peer.stable);
+            peer.timeout = window.setTimeout(directFailure, this.source ? 20000 : 23000);
           }
+          if (!this.source) this.callbacks.warning?.("Recuperando conexão direta…");
+          scheduleRestart(connection.connectionState === "failed" ? 200 : 1500);
           break;
       }
     };
@@ -304,26 +405,42 @@ export class DirectRoom {
         await this.configureSender(video.sender, peer.budget);
         await connection.setLocalDescription(await connection.createOffer());
         if (connection.localDescription) {
+          noteDescription(peer.local, connection.localDescription);
           this.send({ type: "offer", peer: id, data: udpDescription(connection.localDescription) });
           this.send({ type: "audio-available", peer: id, data: this.audioAvailable });
         }
       } catch {
-        this.remove(id);
+        if (this.peers.get(id) === peer) {
+          this.callbacks.warning?.("Não foi possível criar a oferta de áudio e vídeo para este espectador.");
+          this.remove(id);
+        }
       }
       return;
     }
     const peer = this.peers.get(id);
     if (!peer) return;
     const { connection } = peer;
+    const accept = async (candidate: RTCIceCandidateInit) => {
+      try {
+        await connection.addIceCandidate(candidate);
+        noteRoute(peer.remote, candidate.candidate);
+      } catch {
+        // A delayed candidate from a previous ICE generation must not end this viewer.
+        peer.rejected++;
+      }
+    };
     try {
       if (signal.type === "ice" && isDirectUdpCandidate(signal.data.candidate ?? "")) {
-        if (connection.remoteDescription) await connection.addIceCandidate(signal.data).catch(() => undefined);
+        if (connection.remoteDescription) await accept(signal.data);
         else if (peer.pendingIce.length < 128) peer.pendingIce.push(signal.data);
       }
       if (signal.type === "offer" || signal.type === "answer") {
-        await connection.setRemoteDescription(udpDescription(signal.data));
+        const description = udpDescription(signal.data);
+        await connection.setRemoteDescription(description);
+        noteDescription(peer.remote, description);
+        if (signal.type === "answer") peer.onAnswer?.();
         for (const candidate of peer.pendingIce.splice(0)) {
-          await connection.addIceCandidate(candidate).catch(() => undefined);
+          await accept(candidate);
         }
         if (signal.type === "offer") {
           for (const transceiver of connection.getTransceivers()) {
@@ -331,13 +448,16 @@ export class DirectRoom {
           }
           await connection.setLocalDescription(await connection.createAnswer());
           if (connection.localDescription) {
+            noteDescription(peer.local, connection.localDescription);
             this.send({ type: "answer", data: udpDescription(connection.localDescription) });
           }
         }
       }
     } catch {
-      if (this.source) this.remove(id);
-      else this.fail("A negociação com o PC transmissor falhou.");
+      if (this.source) {
+        this.callbacks.warning?.("Falha ao processar a resposta de mídia do espectador.");
+        this.remove(id);
+      } else this.fail("A negociação com o PC transmissor falhou.");
     }
   }
 

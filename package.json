@@ -10,6 +10,8 @@
     "dev": "npm run build && electron .",
     "dev:web": "vite",
     "start": "electron .",
+    "test:ice-missing": "electron tests/webrtc.cjs --missing",
+    "test:ice-retry": "electron tests/webrtc.cjs --retry",
     "test:webrtc": "electron tests/webrtc.cjs",
     "test:network": "npm run build:signaling && node --test tests/network.test.cjs",
     "check": "tsc --noEmit",

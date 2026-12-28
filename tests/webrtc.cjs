@@ -4,8 +4,12 @@ const fs = require("node:fs");
 const ts = require("typescript");
 const path = require("node:path");
 
-async function smoke(DirectRoom, real) {
+async function smoke(DirectRoom, real, modeTest) {
+  let offers = 0;
+  const seen = {host:{},viewer:{}};
+  const summary = () => JSON.stringify({offers,seen});
   const ports = {};
+  if (modeTest !== "all") setTimeout(()=>console.log("ICE probe "+summary()),5500);
   let started = false;
   let host, viewer;
   const channel = (request, mode) => {
@@ -14,6 +18,17 @@ async function smoke(DirectRoom, real) {
     ports[mode] = port1;
     port1.onmessage = ({data}) => {
       const message = JSON.parse(data);
+      if (message.type === "offer") offers++;
+      // Only the in-memory test bridge filters routes. Never print ICE strings, addresses or SDP.
+      const drop = modeTest === "missing" || (modeTest === "retry" && offers < 2);
+      if (message.type === "ice") {
+        const kind = new RTCIceCandidate(message.data).type;
+        seen[mode][kind] = (seen[mode][kind] ?? 0) + 1;
+        if (drop || (modeTest === "mapped" && kind !== "srflx")) return;
+      }
+      if (message.data?.sdp && (drop || modeTest === "mapped")) {
+        message.data.sdp = message.data.sdp.split("\r\n").filter(line => !line.startsWith("a=candidate:")).join("\r\n");
+      }
       if (mode === "host") {
         delete message.peer;
         ports.viewer.postMessage(JSON.stringify(message));
@@ -39,7 +54,14 @@ async function smoke(DirectRoom, real) {
   document.body.append(video);
   try {
     return await new Promise((resolve,reject)=>{
-      const error = msg => reject(new Error(msg));
+      const error = msg => {
+        if (modeTest === "missing" && msg.includes("remota nenhuma") && offers >= 2 &&
+            !/DSTREAM3|candidate:|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/.test(msg)) {
+          return resolve({diagnostic:msg,offers});
+        }
+        reject(new Error(msg+" "+summary()));
+      };
+      setTimeout(()=>error("Nenhum quadro"),29000);
       host = new DirectRoom(source,"",{error,ready:(_,invite)=>{
         viewer = new DirectRoom(null,invite || "test",{error,ready:()=>{},stream:async media=>{
           if (started) return;
@@ -52,7 +74,9 @@ async function smoke(DirectRoom, real) {
             const info = [...stats.values()].find(row=>row.type==="outbound-rtp" && row.kind==="video");
             if (!peer.udpReady || !info?.framesEncoded || !video.videoWidth) return error("No decoded frame");
             await host.availableBitrate();
-            resolve({width:video.videoWidth,height:video.videoHeight,udp:peer.udpReady,frames:info.framesEncoded});
+            if (modeTest === "missing") return error("Conexão inesperada");
+            if (modeTest === "retry" && offers < 2) return error("ICE restart ausente");
+            resolve({offers,seen,width:video.videoWidth,height:video.videoHeight,udp:peer.udpReady,frames:info.framesEncoded});
           });
         }});
       }});
@@ -83,12 +107,14 @@ app.whenReady().then(async()=>{
     ipcMain.handle("signaling:close",()=>{});
   }
   const win = new BrowserWindow({show:false,webPreferences:{preload:port ? path.resolve(__dirname,"../desktop/preload.cjs") : undefined,backgroundThrottling:false,sandbox:true,contextIsolation:true,nodeIntegration:false}});
+  win.webContents.on("console-message",event=>{ if (event.message?.startsWith("ICE probe")) console.log(event.message); });
   await win.loadURL("app://dstream/");
   const code = ts.transpileModule(fs.readFileSync(path.join(__dirname,"../src/stream.ts"),"utf8"),{
     compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}
   }).outputText;
-  const result = await win.webContents.executeJavaScript("(()=>{const exports={};"+code+";return ("+smoke+" )(exports.DirectRoom,"+Boolean(port)+")})()");
+  const mode = process.argv.includes("--missing") ? "missing" : process.argv.includes("--retry") ? "retry" : process.argv.includes("--mapped") ? "mapped" : "all";
+  const result = await win.webContents.executeJavaScript("(()=>{const exports={};"+code+";return ("+smoke+" )(exports.DirectRoom,"+Boolean(port)+","+JSON.stringify(mode)+")})()");
   console.log("WebRTC OK",JSON.stringify(result));
   app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1);});
-setTimeout(()=>{console.error("WebRTC timeout");app.exit(1);},22000);
+setTimeout(()=>{console.error("WebRTC timeout");app.exit(1);},34000);
