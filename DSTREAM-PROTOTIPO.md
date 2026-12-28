@@ -1,13 +1,13 @@
 # DStream — Especificação do protótipo
 
 
-**Situação** A versão 0.2.6 reutiliza a janela aberta ao iniciar o DStream novamente e tem captura nativa de vídeo e áudio de aplicativos no Windows 11 e transporte de mídia direto por UDP. O anfitrião inicia a sinalização TLS durante a live e mantém a sala em memória.
+**Situação** A versão 0.2.6 reutiliza a janela aberta ao iniciar o DStream novamente e tem captura nativa de vídeo e áudio de aplicativos no Windows 11 e transporte de mídia direto por UDP. Um Worker da Cloudflare coordena a sala enquanto o anfitrião estiver conectado.
 
 ## 1. Objetivo esperado
 
 Permitir que uma pessoa compartilhe um monitor ou uma janela com até **10 espectadores** em PCs Windows 11. O mesmo aplicativo instalado por `.exe` serve para transmitir e assistir. O espectador cola o convite completo, clica em **Entrar** e acompanha a transmissão ao vivo assim que conecta. A experiência deve favorecer baixo atraso para que amigos possam reagir juntos em uma chamada no Discord.
 
-Cada espectador recebe vídeo e, quando disponível, áudio diretamente do PC transmissor. O próprio anfitrião coordena a sessão e a conexão por um sinalizador local. O estado existe em memória durante a live. A primeira versão trabalha com mídia ao vivo, sem gravação, replay, contas, aprovação manual de entrada ou chamada de voz integrada.
+Cada espectador recebe vídeo e, quando disponível, áudio diretamente do PC transmissor. Cada sala usa um Durable Object com estado vinculado aos WebSockets. A primeira versão trabalha com mídia ao vivo, sem gravação, replay, contas, aprovação manual de entrada ou chamada de voz integrada.
 
 ## 2. Regras de funcionamento
 
@@ -30,10 +30,10 @@ flowchart LR
     A["Áudio do aplicativo selecionado"] -->|WASAPI por processo| C
     C -->|Quadros I420 e PCM por pipes locais| H["DStream Electron — transmissor"]
     H -->|WebRTC direto por UDP| V["DStream Electron — espectador"]
-    H <-->|WSS local| S["Axum e rustls — PC do transmissor"]
-    V <-->|WSS com certificado verificado| S
-    H -. ICE/STUN .-> I["STUN para convites públicos"]
-    V -. ICE/STUN .-> I
+    H <-->|WSS| S["Cloudflare Worker e Durable Object"]
+    V <-->|WSS| S
+    H -. ICE .-> R["STUN da Cloudflare"]
+    V -. ICE .-> R
 ```
 
 | Componente | Responsabilidade e tecnologia |
@@ -42,7 +42,7 @@ flowchart LR
 | Captura de vídeo | O executável Rust usa a crate `windows-capture`, Windows Graphics Capture e Direct3D 11 para enumerar e capturar monitores e janelas. A captura começa após o usuário confirmar a fonte no seletor do DStream. [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture) · [windows-capture](https://docs.rs/windows-capture/latest/windows_capture/) |
 | Ponte local | O processo principal do Electron abre o capturador, valida a fonte escolhida e troca comandos e quadros binários por pipes. O renderizador isolado recebe cada quadro por um `MessagePort`. A ponte solicita um quadro de vídeo por vez e recebe o PCM em um processo auxiliar, com um pedido de áudio pendente por vez para limitar a fila. [Canais de mensagens do Electron](https://www.electronjs.org/docs/latest/tutorial/message-ports) |
 | Codificação e reprodução | O Chromium cria uma trilha de vídeo a partir dos quadros I420 e, para janelas, uma trilha de áudio a partir do PCM. Cada espectador recebe as trilhas disponíveis por uma conexão WebRTC direta sobre UDP e o player do DStream reproduz a mídia. [Recepção de trilhas no WebRTC](https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection/track_event) |
-| Sinalização | O Electron inicia um processo Rust por live no PC de quem transmite. Axum e rustls escutam na porta TCP 8787 com um certificado efêmero. Os apps usam WSS para trocar SDP e ICE. O processo principal do Electron valida o certificado e encaminha mensagens ao renderizador por um canal IPC. [Conexões WebRTC e sinalização](https://webrtc.org/getting-started/peer-connections) |
+| Sinalização | O processo principal mantém o WebSocket de saída para o Worker configurado no build. Os clientes cifram SDP e ICE. O Durable Object encaminha as mensagens e controla vagas, acessos e encerramento. |
 | Atualização no Windows | O aplicativo instalado consulta as versões estáveis no GitHub Releases. O download e o reinício dependem da confirmação do usuário. O GitHub serve o instalador e os metadados de atualização. |
 
 ### Processamento de mídia
@@ -64,9 +64,9 @@ flowchart LR
 
 ### Quem transmite
 
-1. Abrir o DStream, preencher **Endereço do convite** se precisar anunciar um IP específico e clicar em **Transmitir tela**. Escolher a fonte e confirmar em **Compartilhar**.
-2. O capturador Rust abre a fonte. Após o primeiro quadro, o DStream mostra a prévia e inicia a sinalização no próprio PC. Para janelas, o capturador de áudio inicia em paralelo. Se o Windows não conseguir abrir a fonte de áudio, o estúdio avisa e mantém a captura de vídeo. O modo **Automático** começa em 720p30, com opção de alterar o perfil no estúdio.
-3. O sinalizador abre a porta TCP 8787, gera o certificado e cria as credenciais locais. O anfitrião comprova seu papel com um token separado, usado pela conexão de loopback.
+1. Abrir o DStream, clicar em **Transmitir tela**. Escolher a fonte e confirmar em **Compartilhar**.
+2. O capturador Rust abre a fonte. Após o primeiro quadro, o DStream mostra a prévia e abre a sala no Worker. Para janelas, o capturador de áudio inicia em paralelo. Se o Windows não conseguir abrir a fonte de áudio, o estúdio avisa e mantém a captura de vídeo. O modo **Automático** começa em 720p30, com opção de alterar o perfil no estúdio.
+3. O cliente gera a credencial aleatória e recebe do Worker o identificador da sessão. O estúdio disponibiliza o convite completo.
 4. O transmissor mantém o canal WSS aberto, clica em **Copiar convite** e compartilha o convite completo. A tela de transmissão mostra a fonte, a qualidade atual, o número de espectadores e o botão **Encerrar**.
 5. Para cada entrada, o transmissor cria uma conexão WebRTC, negocia as trilhas pela API e envia a mídia diretamente assim que o caminho é estabelecido.
 6. Para mudar a fonte durante a live, clicar em **Mudar tela**, selecionar outra fonte e confirmar. O Electron abre um segundo capturador de vídeo com o perfil e a preferência de borda atuais. A troca ocorre quando há um quadro completo e o renderizador está pronto para recebê-lo. O capturador anterior é encerrado nesse momento. Em caso de erro ou após oito segundos sem resposta, o DStream descarta a tentativa e mantém a fonte anterior.
@@ -75,7 +75,7 @@ flowchart LR
 ### Quem assiste
 
 1. Abrir o DStream, colar o convite completo e clicar em **Entrar**.
-2. O aplicativo abre uma conexão TLS com o endereço do convite e compara o SHA-256 do certificado recebido com a impressão digital esperada. Após a verificação, envia o token. O sinalizador valida a credencial e a disponibilidade de vaga.
+2. O espectador valida o convite e abre uma conexão WSS com o Worker configurado. O serviço verifica a prova de admissão e a vaga. O anfitrião autentica a primeira mensagem antes de iniciar a negociação de mídia.
 3. Os dois PCs trocam oferta, resposta e candidatos ICE pela API. Depois de confirmar o caminho direto, o espectador recebe o vídeo ao vivo e o áudio disponível. Um quadro-chave torna possível iniciar a reprodução no ponto atual da live.
 4. Se o convite for inválido, a sala estiver cheia, a sessão acabar ou a conexão direta falhar, a interface indica o motivo. O espectador pode sair sem interferir nas outras conexões.
 
@@ -84,21 +84,20 @@ flowchart LR
 - Ao encerrar, o transmissor interrompe a captura, fecha as conexões e fecha o canal WSS. O serviço invalida o convite e informa aos espectadores conectados pelo canal de sinalização.
 - Se o transmissor fechar inesperadamente, as conexões diretas param de receber mídia. O serviço usa a desconexão do canal WebSocket ou a expiração do heartbeat para fechar a sala e liberar as vagas.
 - O sinalizador libera a vaga quando a conexão do espectador se encerra. O limite de dez inclui conexões ativas e entradas em negociação.
-- Se a sinalização cair, o cliente encerra a sala. Cada nova live recebe um certificado, um identificador e credenciais novos.
+- O espectador tenta recuperar quedas anormais de conexão. Quando o anfitrião sai, a sala termina e um novo convite será necessário.
 
 ## 5. Sessão, sinalização e qualidade automática
 
 ### Dados e protocolo
 
-O convite começa com `DSTREAM1.` e codifica o IP, a porta anunciada, um endereço de rede local opcional, o número de sala de oito caracteres, o token de espectador de 128 bits e o SHA-256 do certificado em Base64URL. O formato facilita copiar e colar. Quem recebe o convite consegue ler seus campos, então o compartilhamento deve usar um canal privado. O token é gerado com aleatoriedade criptográfica, e o sinalizador guarda seu verificador SHA-256 em memória e compara em tempo constante.
+O convite DSTREAM3 contém o identificador aleatório da sala, o identificador da geração do convite e um segredo de 256 bits. Uma prova derivada do segredo é enviada ao Worker. A chave de mídia do WebRTC é negociada pelos clientes, e as mensagens de negociação são cifradas com AES-256-GCM, chaves separadas por conexão e sentido e controle de sequência. O anfitrião pode trocar o segredo e desconectar todos sem interromper a captura.
 
-- A credencial de controle é independente do token de espectador. O servidor aceita o papel de anfitrião pela interface de loopback e aplica limites a tentativas de entrada por IP e por sessão.
-- O TLS autentica o sinalizador por meio da impressão digital entregue no convite. A mídia usa a criptografia do WebRTC e trafega diretamente entre os PCs por UDP. O app filtra candidatos persistidos no SDP e candidatos ICE enviados separadamente, e verifica o par selecionado antes de mostrar a transmissão. [Transportes do WebRTC](https://www.rfc-editor.org/rfc/rfc8835.html) · [Segurança do WebRTC](https://www.rfc-editor.org/rfc/rfc8827.html#section-6.5)
-- No modo automático, o anfitrião consulta seu IP público por HTTPS e conserva um endereço de rede local no convite. O espectador tenta os endereços em paralelo e envia o token apenas pela primeira conexão com o certificado esperado. Se a descoberta falhar, o convite contém apenas o endereço local. O campo manual permite substituir o endereço ou anunciar outra porta externa. O roteador e o firewall precisam permitir que o espectador alcance a porta TCP 8787 do anfitrião. [API do ipify](https://www.ipify.org/) · [Sinalização e ICE](https://webrtc.org/getting-started/peer-connections)
+O aplicativo usa STUN para descoberta de rotas, filtra candidatos ICE e verifica o par UDP escolhido antes de exibir a mídia. Não há TURN nem mapeamento de portas pelo app. Consulte [implantação e limites](CLOUDFLARE.md).
+
 ### Escolha e ajuste do perfil
 
 - Usar **720p30 como ponto de partida do primeiro ensaio**. Para o modo automático, estimar a capacidade com os sinais de rede disponíveis após conectar. Em caso de congestionamento persistente, reduzir primeiro a taxa de bits e depois baixar o perfil, por exemplo de 60 para 30 FPS ou de 720p para 480p. Subir de novo em etapas após um período estável.
-- Observar número de espectadores, taxa efetiva de envio, perda, RTT e sinais de congestionamento por conexão. Como todos recebem quadros da mesma captura, o ajuste de resolução e FPS afeta todos os espectadores. Verificar se é possível manter o perfil quando apenas um espectador tem uma conexão instável, sem acumular fila na conexão dele. [Estatísticas do WebRTC](https://developer.mozilla.org/en-US/docs/Web/API/RTCStatsReport)
+- Observar número de espectadores, taxa efetiva de envio, perda, RTT e sinais de congestionamento por conexão. Como todos recebem quadros da mesma captura, o ajuste de resolução e FPS afeta todos os espectadores. A captura automática acompanha a maior estimativa de banda. Cada emissor limita a taxa e a resolução de vídeo conforme sua própria estimativa, com redução imediata e aumento gradual. [Estatísticas do WebRTC](https://developer.mozilla.org/en-US/docs/Web/API/RTCStatsReport)
 - Dimensionar a qualidade pelo **upload agregado**. Dez conexões a 3 Mb/s cada consomem aproximadamente 30 Mb/s de vídeo, além de áudio e sobrecarga. O limite de dez espectadores é uma meta de capacidade. A maior combinação de resolução e FPS depende do PC, do conteúdo e das redes envolvidas.
 
 ## 6. Etapas e critérios de validação

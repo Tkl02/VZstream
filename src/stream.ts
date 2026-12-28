@@ -19,7 +19,6 @@ declare global {
   }
 }
 
-const stunUrl = import.meta.env.VITE_DSTREAM_STUN_URL?.trim() || "stun:stun.cloudflare.com:3478";
 
 const signalErrors: Record<string, string> = {
   invalid: "Convite inválido ou transmissão encerrada.",
@@ -34,8 +33,12 @@ export function bitrate(profile: Profile) {
 }
 
 interface RoomCallbacks {
-  ready: (code: string, invite?: string, localOnly?: boolean) => void;
-  error: (message: string) => void;
+  ready: (code: string, invite?: string) => void;
+  invitation?: (invite: string, scope: string, rotated: boolean) => void;
+  warning?: (message: string) => void;
+  viewers?: (ids: string[]) => void;
+  stats?: (id: string, summary: string) => void;
+  error: (message: string, retryable?: boolean) => void;
   count?: (count: number) => void;
   stream?: (stream: MediaStream) => void;
   connected?: () => void;
@@ -47,6 +50,11 @@ type Peer = {
   pendingIce: RTCIceCandidateInit[];
   timeout: number;
   udpReady: boolean;
+  retry?: number;
+  restarts: number;
+  stable?: number;
+  budget?: number;
+  pendingBudget?: number;
   media?: MediaStream;
   audioSender?: RTCRtpSender;
   stopWatching?: () => void;
@@ -83,8 +91,6 @@ export class DirectRoom {
   private bridge = window.dstreamSignaling;
   private request = crypto.randomUUID();
   private invite?: string;
-  private localOnly = false;
-  private iceServers: RTCIceServer[] = [];
   private peers = new Map<string, Peer>();
   private closed = false;
   private deadline: number;
@@ -93,7 +99,7 @@ export class DirectRoom {
   private audioAvailable = false;
 
   constructor(private source: MediaStream | null, value: string, private callbacks: RoomCallbacks) {
-    this.deadline = window.setTimeout(() => this.fail("A sinalização não respondeu. Confira o endereço e a porta."), 12000);
+    this.deadline = window.setTimeout(() => this.fail("O serviço de salas não respondeu. Verifique a conexão."), 20000);
     if (!this.bridge) {
       queueMicrotask(() => this.fail("Abra o aplicativo desktop para usar um convite."));
       return;
@@ -118,11 +124,13 @@ export class DirectRoom {
         if (typeof data === "string") {
           await this.receive(JSON.parse(data) as Signal);
         } else if (data?.type === "failure") {
-          this.fail(data.message);
+          this.fail(data.message, data.retryable);
         } else if (data?.type === "setup") {
           this.invite = data.invite;
-          this.localOnly = !data.internet;
-          if (data.internet && stunUrl.startsWith("stun:")) this.iceServers = [{ urls: stunUrl }];
+          if (data.rotated) for (const id of this.peers.keys()) this.remove(id);
+          this.callbacks.invitation?.(this.invite ?? "", "WebRTC · P2P", !!data.rotated);
+        } else if (data?.type === "warning") {
+          this.callbacks.warning?.(data.message);
         }
       }).catch(() => this.fail("Não foi possível negociar a conexão."));
     };
@@ -138,14 +146,24 @@ export class DirectRoom {
     void this.bridge?.close(this.request).catch(() => undefined);
   }
 
-  private fail(message: string) {
+  private fail(message: string, retryable = false) {
     if (this.closed) return;
     this.close();
-    this.callbacks.error(message);
+    this.callbacks.error(message, retryable);
   }
 
   private send(message: object) {
     this.transport?.postMessage(JSON.stringify(message));
+  }
+
+  rotate() {
+    if (this.source && !this.closed) this.send({type:"rotate"});
+  }
+
+  kick(id: string) {
+    if (!this.source || !this.peers.has(id)) return;
+    this.send({type:"kick", peer:id});
+    this.remove(id);
   }
 
   private remove(id: string) {
@@ -153,6 +171,8 @@ export class DirectRoom {
     if (!peer) return;
     this.peers.delete(id);
     window.clearTimeout(peer.timeout);
+    window.clearTimeout(peer.retry);
+    window.clearTimeout(peer.stable);
     peer.stopWatching?.();
     peer.connection.onconnectionstatechange = null;
     peer.connection.onicecandidate = null;
@@ -164,20 +184,22 @@ export class DirectRoom {
   private updateCount() {
     const connected = [...this.peers.values()].filter((peer) => peer.udpReady);
     this.callbacks.count?.(connected.length);
+    this.callbacks.viewers?.([...this.peers.keys()]);
   }
 
   private createPeer(id: string) {
-    const connection = new RTCPeerConnection({ iceServers: this.iceServers });
+    const connection = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }], iceTransportPolicy: "all", bundlePolicy: "max-bundle" });
     const directFailure = () => this.source
       ? this.remove(id)
-      : this.fail("Não foi possível receber a transmissão por UDP direto. Verifique se a rede permite esse tipo de conexão.");
+      : this.fail("A rede não permitiu uma conexão P2P por UDP. O DStream não usa retransmissão.");
     const peer: Peer = {
       connection,
       pendingIce: [],
       timeout: window.setTimeout(directFailure, 16000),
-      udpReady: false,
+      udpReady: false, restarts: 0,
     };
     this.peers.set(id, peer);
+    this.updateCount();
 
     const transports = new Set<RTCIceTransport>();
     const verifyUdp = () => {
@@ -196,6 +218,9 @@ export class DirectRoom {
       }
       if (!pairs.length || pairs.some(pair => !pair) || peer.udpReady) return;
       peer.udpReady = true;
+      window.clearTimeout(peer.retry);
+      window.clearTimeout(peer.stable);
+      peer.stable = window.setTimeout(() => { peer.restarts = 0; }, 30000);
       window.clearTimeout(peer.timeout);
       if (!this.source) {
         this.callbacks.connected?.();
@@ -217,17 +242,33 @@ export class DirectRoom {
           verifyUdp();
           break;
         case "failed":
-          directFailure();
-          break;
         case "disconnected":
           peer.udpReady = false;
           this.updateCount();
+          window.clearTimeout(peer.stable);
           window.clearTimeout(peer.timeout);
-          peer.timeout = window.setTimeout(directFailure, 10000);
+          peer.timeout = window.setTimeout(directFailure, this.source ? 14000 : 17000);
+          if (!this.source) this.callbacks.warning?.("Recuperando conexão direta…");
+          if (this.source && peer.restarts < 2) {
+            window.clearTimeout(peer.retry);
+            peer.retry = window.setTimeout(async () => {
+              if (this.peers.get(id) !== peer || connection.signalingState !== "stable" || peer.udpReady) return;
+              peer.restarts++;
+              try {
+                await connection.setLocalDescription(await connection.createOffer({iceRestart:true}));
+                if (connection.localDescription && this.peers.get(id) === peer) {
+                  this.send({ type:"offer", peer:id, data:udpDescription(connection.localDescription) });
+                }
+              } catch { if (this.peers.get(id) === peer) directFailure(); }
+            }, connection.connectionState === "failed" ? 100 : 1500);
+          }
           break;
       }
     };
-    connection.ontrack = ({ track, streams }) => {
+    connection.ontrack = ({ track, streams, receiver }) => {
+      if ("jitterBufferTarget" in receiver && track.kind === "video") {
+        try { receiver.jitterBufferTarget = 40; } catch { /* Keep Chromium defaults. */ }
+      }
       peer.media = streams[0] || new MediaStream([track]);
       if (peer.udpReady) this.callbacks.stream?.(peer.media);
     };
@@ -238,7 +279,7 @@ export class DirectRoom {
     if (signal.type === "ready") {
       window.clearTimeout(this.deadline);
       if (!this.source) this.createPeer("");
-      this.callbacks.ready(signal.code, this.invite, this.localOnly);
+      this.callbacks.ready(signal.code, this.invite);
       return;
     }
     if (signal.type === "error") return this.fail(signalErrors[signal.code] || "Erro de sinalização.");
@@ -260,7 +301,7 @@ export class DirectRoom {
         const audio = this.audioAvailable && this.source.getAudioTracks()[0];
         peer.audioSender = connection.addTransceiver(audio || "audio", options).sender;
         preferScreenCodec(video);
-        await this.configureSender(video.sender);
+        await this.configureSender(video.sender, peer.budget);
         await connection.setLocalDescription(await connection.createOffer());
         if (connection.localDescription) {
           this.send({ type: "offer", peer: id, data: udpDescription(connection.localDescription) });
@@ -276,7 +317,7 @@ export class DirectRoom {
     const { connection } = peer;
     try {
       if (signal.type === "ice" && isDirectUdpCandidate(signal.data.candidate ?? "")) {
-        if (connection.remoteDescription) await connection.addIceCandidate(signal.data);
+        if (connection.remoteDescription) await connection.addIceCandidate(signal.data).catch(() => undefined);
         else if (peer.pendingIce.length < 128) peer.pendingIce.push(signal.data);
       }
       if (signal.type === "offer" || signal.type === "answer") {
@@ -300,13 +341,15 @@ export class DirectRoom {
     }
   }
 
-  private async configureSender(sender: RTCRtpSender) {
+  private async configureSender(sender: RTCRtpSender, budget?: number) {
     if (sender.track?.kind !== "video") return;
     const parameters = sender.getParameters();
     if (!parameters.encodings?.length) return;
-    parameters.degradationPreference = "maintain-resolution";
-    parameters.encodings[0].scaleResolutionDownBy = 1;
-    parameters.encodings[0].maxBitrate = bitrate(this.profile);
+    const target = bitrate(this.profile);
+    const cap = Math.max(300_000, Math.min(budget ?? target, target));
+    parameters.degradationPreference = "balanced";
+    parameters.encodings[0].scaleResolutionDownBy = Math.max(1, Math.min(this.profile.height / 360, Math.sqrt(target / cap)));
+    parameters.encodings[0].maxBitrate = Math.round(cap);
     parameters.encodings[0].maxFramerate = this.profile.fps;
     // The native capture process also caps the frame dimensions and cadence.
     await sender.setParameters(parameters).catch(() => undefined);
@@ -330,25 +373,47 @@ export class DirectRoom {
   async setProfile(profile: Profile) {
     if (!this.source) return;
     this.profile = profile;
-    await Promise.allSettled([...this.peers.values()].flatMap(({ connection }) =>
-      connection.getSenders().map((sender) => this.configureSender(sender))));
+    await Promise.allSettled([...this.peers.values()].flatMap(peer =>
+      peer.connection.getSenders().map((sender) => this.configureSender(sender, peer.budget))));
   }
 
   async availableBitrate() {
-    const reports = await Promise.allSettled([...this.peers.values()]
-      .filter(peer => peer.udpReady)
-      .map(({ connection }) => connection.getStats()));
     const estimates: number[] = [];
-    for (const report of reports) {
-      if (report.status !== "fulfilled") continue;
-      report.value.forEach((stat) => {
-        if (stat.type === "transport" && typeof stat.selectedCandidatePairId === "string") {
-          const pair = report.value.get(stat.selectedCandidatePairId);
-          if (typeof pair?.availableOutgoingBitrate === "number") estimates.push(pair.availableOutgoingBitrate);
+    await Promise.allSettled([...this.peers].filter(([,p]) => p.udpReady).map(async ([id,peer]) => {
+      const report = await peer.connection.getStats();
+      if (this.peers.get(id) !== peer) return;
+      let estimate = 0;
+      const summary: string[] = [];
+      report.forEach(stat => {
+        if (stat.type === "remote-inbound-rtp" && stat.kind === "video") {
+          if (Number.isFinite(stat.fractionLost)) summary.push("perda " + (stat.fractionLost * 100).toFixed(1) + "%");
+          if (Number.isFinite(stat.jitter)) summary.push("jitter " + Math.round(stat.jitter * 1000) + " ms");
         }
+        if (stat.type === "outbound-rtp" && stat.kind === "video" && stat.frameHeight) {
+          summary.push(stat.frameHeight + "p" + (stat.framesPerSecond ? " · " + stat.framesPerSecond + " fps" : ""));
+        }
+        if (stat.type !== "transport" || !stat.selectedCandidatePairId) return;
+        const pair = report.get(stat.selectedCandidatePairId);
+        if (Number.isFinite(pair?.currentRoundTripTime)) summary.push("RTT " + Math.round(pair.currentRoundTripTime * 1000) + " ms");
+        if (Number.isFinite(pair?.availableOutgoingBitrate)) estimate = pair.availableOutgoingBitrate * 0.8;
       });
-    }
-    if (!estimates.length) return undefined;
-    return Math.min(...estimates) * 0.8;
+      this.callbacks.stats?.(id, summary.join(" · "));
+      if (estimate <= 0 || !peer.udpReady) return;
+      estimates.push(estimate);
+      const last = peer.budget ?? bitrate(this.profile);
+      // Back off quickly. Require two samples before increasing a viewer's allocation.
+      if (estimate > last * 1.15 && !peer.pendingBudget) {
+        peer.pendingBudget = estimate;
+        return;
+      }
+      const next = Math.min(estimate, peer.pendingBudget ?? estimate);
+      peer.pendingBudget = undefined;
+      if (peer.budget && Math.abs(next - last) < last * 0.12) return;
+      peer.budget = next;
+      const sender = peer.connection.getSenders().find(s => s.track?.kind === "video");
+      if (sender) await this.configureSender(sender, next);
+    }));
+    // The shared capture must have enough pixels for the fastest viewer.
+    return estimates.length ? Math.max(...estimates) : undefined;
   }
 }

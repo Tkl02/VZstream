@@ -10,12 +10,20 @@
     "dev": "npm run build && electron .",
     "dev:web": "vite",
     "start": "electron .",
+    "test:webrtc": "electron tests/webrtc.cjs",
+    "test:network": "npm run build:signaling && node --test tests/network.test.cjs",
     "check": "tsc --noEmit",
     "build:capture": "cargo build --locked --release --manifest-path capture/Cargo.toml",
     "build:signaling": "cargo build --locked --release --manifest-path signaling/Cargo.toml",
     "build:ui": "tsc --noEmit && vite build",
-    "build": "npm run build:capture && npm run build:signaling && npm run build:ui",
-    "package:win": "npm run build && electron-builder --win nsis --x64 --publish never"
+    "build": "npm run build:capture && npm run build:ui",
+    "package:win": "node cloudflare/configure.cjs && npm run build && electron-builder --win nsis --x64 --publish never",
+    "cloudflare:verify": "node cloudflare/verify.cjs",
+    "cloudflare:configure": "node cloudflare/configure.cjs",
+    "cloudflare:dev": "npm --prefix cloudflare run dev",
+    "cloudflare:deploy": "npm --prefix cloudflare run deploy",
+    "test:cloudflare": "node --test tests/cloudflare.test.cjs",
+    "dev:local": "npm run build && electron . --local-signal"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4",
@@ -43,7 +51,13 @@
     },
     "files": [
       "dist/**/*",
-      "desktop/**/*.cjs",
+      "desktop/main.cjs",
+      "desktop/preload.cjs",
+      "desktop/capture.cjs",
+      "desktop/updates.cjs",
+      "desktop/cloud-session.cjs",
+      "desktop/cloud-signaling.cjs",
+      "desktop/worker.json",
       "desktop/icon.ico",
       "package.json"
     ],
@@ -51,10 +65,6 @@
       {
         "from": "capture/target/release/dstream-capture.exe",
         "to": "dstream-capture.exe"
-      },
-      {
-        "from": "signaling/target/release/dstream-signaling.exe",
-        "to": "dstream-signaling.exe"
       }
     ],
     "win": {

@@ -1,0 +1,14 @@
+{
+  "name": "dstream-signal",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "deploy": "wrangler deploy",
+    "check": "wrangler deploy --dry-run",
+    "login": "wrangler login"
+  },
+  "devDependencies": {
+    "wrangler": "4.177.0"
+  }
+}

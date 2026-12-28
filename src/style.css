@@ -51,8 +51,6 @@ svg { width: 17px; height: 17px; flex: 0 0 auto; }
 .card-intro p, .view-heading p { @apply mt-1 text-sm text-muted; }
 .card-control { @apply flex min-w-0 flex-col gap-1.5; }
 .card-control small { @apply text-xs text-muted; }
-.network-options summary { @apply cursor-pointer py-1 text-xs text-muted; }
-.network-options[open] .code-field { @apply mt-1; }
 .join-row { @apply flex items-stretch gap-2; }
 .code-field { @apply flex min-w-0 flex-1 items-center gap-2.5 rounded-xl border border-line bg-[#131914] px-3 text-muted focus-within:border-accent; }
 .code-field input { @apply w-full min-w-0 bg-transparent py-3 font-mono text-sm text-ink outline-none; }
@@ -152,3 +150,9 @@ svg { width: 17px; height: 17px; flex: 0 0 auto; }
 .source-picker label { @apply mt-5 block text-sm font-semibold; }
 .source-picker select { @apply mt-2 block min-h-10 w-full rounded-lg border border-line bg-page px-3 text-sm text-ink; }
 .picker-actions { @apply mt-5 flex justify-end gap-2; }
+
+.access summary { @apply cursor-pointer text-sm text-muted; }
+.access button { @apply my-1 text-xs; }
+#participants { @apply grid max-h-32 gap-1 overflow-auto text-accent; }
+#invite-scope[hidden] { display: none; }
+#participants small { @apply block text-xs text-muted; }

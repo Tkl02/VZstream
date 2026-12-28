@@ -2,7 +2,7 @@ const { app, autoUpdater, BrowserWindow, ipcMain, Menu, net, protocol, session, 
 const { join } = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { registerCaptureHandlers } = require("./capture.cjs");
-const { registerSignalingHandler } = require("./signaling.cjs");
+const { registerSignalingHandler } = require("./cloud-signaling.cjs");
 const { configureUpdates } = require("./updates.cjs");
 
 if (!app.requestSingleInstanceLock()) {
@@ -61,7 +61,7 @@ app.whenReady().then(async () => {
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   const isBroadcasting = registerCaptureHandlers(window, appPage);
-  registerSignalingHandler(window, appPage);
+  registerSignalingHandler(window, appPage, isBroadcasting);
   const updates = process.platform === "win32" ? configureUpdates(window, isBroadcasting) : undefined;
   ipcMain.on("updates:check", (event) => {
     if (window.isDestroyed() || event.sender !== window.webContents ||

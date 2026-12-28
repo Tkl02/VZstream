@@ -6,15 +6,15 @@ Aplicativo para compartilhar uma janela ou um monitor entre PCs com Windows 11. 
 
 - **Captura nativa.** O DStream lista os monitores e as janelas do Windows em um seletor próprio. O executável Rust `dstream-capture.exe` captura a fonte escolhida com Windows Graphics Capture e Direct3D 11, aplica os limites de resolução e FPS e entrega os quadros por um canal local.
 - **Aplicativo.** O Electron inclui seu próprio Chromium para exibir a interface TypeScript e Tailwind, reproduzir a prévia e transmitir com WebRTC. O runtime incluído aumenta o tamanho do instalador.
-- **Sessão.** O PC transmissor inicia o sinalizador Rust durante a live. O convite carrega o endereço, a porta, um identificador de oito caracteres, o token de acesso e a impressão digital do certificado. O espectador valida o certificado antes de enviar o token. A sala existe em memória, tem até dez vagas e desaparece ao encerrar a live. Cada espectador recebe o vídeo e, quando disponível, o áudio diretamente do transmissor por WebRTC sobre UDP.
-- **Qualidade.** O botão **Qualidade de vídeo** abre os controles. A seleção manual oferece 480p, 720p, 1080p e QHD (1440p) a 30 ou 60 FPS. O modo automático parte de 720p30 e ajusta o perfil quando há estimativas disponíveis no WebRTC. A negociação de vídeo prefere H.264 e mantém os demais codecs compatíveis disponíveis. O encoder prioriza a nitidez e pode reduzir os FPS quando a conexão aperta. A prévia mostra as dimensões da captura e o player mostra as dimensões efetivamente recebidas. O player alinha a imagem aos pixels físicos do monitor. Em tela cheia, ele amplia o vídeo para ocupar o maior espaço possível, preservando a proporção. QHD aproveita uma fonte com pixels disponíveis até 2560 × 1440.
+- **Sessão.** Os clientes abrem conexões WSS com um Worker da Cloudflare. Um Durable Object coordena até dez espectadores por sala. A negociação de mídia é criptografada pelos clientes. O WebRTC envia áudio e vídeo diretamente entre PCs por UDP, com auxílio de STUN e sem TURN.
+- **Qualidade.** O botão **Qualidade de vídeo** abre os controles. A seleção manual oferece 480p, 720p, 1080p e QHD (1440p) a 30 ou 60 FPS. O modo automático parte de 720p30 e ajusta o perfil quando há estimativas disponíveis no WebRTC. A negociação de vídeo prefere H.264 e mantém os demais codecs compatíveis disponíveis. Cada emissor adapta a taxa de bits e a escala ao seu espectador. A captura automática usa a maior estimativa disponível entre os espectadores. A prévia mostra as dimensões da captura e o player mostra as dimensões efetivamente recebidas. O player alinha a imagem aos pixels físicos do monitor. Em tela cheia, ele amplia o vídeo para ocupar o maior espaço possível, preservando a proporção. QHD aproveita uma fonte com pixels disponíveis até 2560 × 1440.
 - **Áudio.** Monitores transmitem somente vídeo. Ao compartilhar uma janela, o DStream envia a imagem dela e o som do aplicativo. No Brave, todas as guias e janelas que usam a mesma árvore de processos entram no áudio, inclusive em segundo plano. Abrir outra janela mantém a transmissão com som. Aplicativos em processos independentes, como o Discord durante a transmissão do navegador, ficam fora. Para interromper o som, desmarque **Áudio da transmissão** no estúdio.
 
 A codificação dedicada por hardware continua prevista na arquitetura.
 
 ## Executar no Windows 11
 
-Para desenvolver, use Node.js 22.12 ou superior, Rust MSVC e as ferramentas C++ do Visual Studio. Na raiz do projeto, instale as dependências, compile o aplicativo e abra o DStream.
+Para usar a sinalização online, siga [Configurar a Cloudflare](CLOUDFLARE.md) antes de abrir uma sala. Para desenvolver, use Node.js 24 ou 26, Rust MSVC e as ferramentas C++ do Visual Studio. Na raiz do projeto, instale as dependências, compile o aplicativo e abra o DStream.
 
 ```powershell
 npm.cmd ci
@@ -33,7 +33,7 @@ Abrir o DStream novamente traz a janela existente para a frente e mantém a tran
 npm.cmd run package:win
 ```
 
-O instalador x64 é gerado na pasta `release`. Ele inclui o cliente, o runtime do Electron, o capturador Rust e o serviço de sinalização local.
+O instalador x64 é gerado na pasta `release`. Ele inclui o cliente, o runtime do Electron, o capturador Rust e o endereço público do Worker. O sinalizador local e os módulos antigos de roteador ficam fora do instalador.
 
 ## Atualizações pelo GitHub Releases
 
@@ -45,10 +45,6 @@ O comando `npm.cmd run package:win` também gera os três arquivos localmente. A
 
 ## Testar entre computadores
 
-Deixe **Endereço do convite** em branco para usar o modo automático. Ao iniciar a live, o DStream consulta o IP público por HTTPS e inclui esse endereço e o IP da rede local no mesmo convite. O espectador tenta ambos e entra pelo primeiro que apresentar o certificado correto. Se a consulta falhar, o estúdio indica que o convite vale para a rede local. A consulta envia apenas uma requisição de descoberta de IP. [API do ipify](https://www.ipify.org/)
+Use o mesmo instalador e o convite completo **DSTREAM3**. O número de oito caracteres serve para identificar a sala. Quem receber o convite pode repassá-lo. Em **Gerenciar acesso**, desconectar um espectador libera a vaga. **Revogar convite e desconectar todos** invalida a credencial anterior e mantém a captura ativa.
 
-O modo automático anuncia a porta TCP 8787. Em IPv4 com roteador NAT, o encaminhamento da porta TCP externa deve apontar para a TCP 8787 do PC transmissor. O firewall também precisa permitir o acesso ao sinalizador. Use **Endereço do convite** para substituir a detecção ou anunciar outra porta externa, no formato `IP:porta` ou `[IPv6]:porta`. Sob CGNAT, o encaminhamento no roteador doméstico pode ser insuficiente. [RFC sobre endereços compartilhados em CGNAT](https://www.rfc-editor.org/rfc/rfc6598)
-
-Em convites para IP público, o WebRTC usa STUN para descobrir possíveis rotas diretas. O padrão é `stun:stun.cloudflare.com:3478`; `VITE_DSTREAM_STUN_URL` permite configurar outro servidor STUN antes de compilar a interface. A porta TCP 8787 é usada para sinalização. As portas UDP da mídia são negociadas pelo WebRTC. Se a rede bloquear a rota UDP direta, o espectador recebe uma mensagem de falha mesmo que a sinalização esteja acessível. [STUN da Cloudflare](https://developers.cloudflare.com/realtime/turn/) · [Transportes do WebRTC](https://www.rfc-editor.org/rfc/rfc8835.html)
-
-O código de oito caracteres exibido no estúdio identifica a sala. O convite completo contém a credencial de acesso e deve ser compartilhado em um canal privado. Use dois clientes com suporte ao formato `DSTREAM1` durante o teste.
+O app usa STUN e só aceita mídia direta por UDP. Se a rede bloquear o P2P, a entrada pode falhar mesmo que a sinalização esteja funcionando. Consulte o [guia de configuração, limites e testes](CLOUDFLARE.md).

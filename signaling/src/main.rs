@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod network;
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
@@ -46,7 +48,7 @@ struct Room {
 
 struct Service {
     code: String,
-    viewer_verifier: [u8; 32],
+    viewer_verifier: Mutex<[u8; 32]>,
     host_verifier: [u8; 32],
     room: Mutex<Room>,
     attempts: Mutex<Attempts>,
@@ -89,7 +91,7 @@ enum Participant {
 }
 
 fn token() -> String {
-    let mut bytes = [0_u8; 16];
+    let mut bytes = [0_u8; 32];
     rand::fill(&mut bytes);
     hex::encode(bytes)
 }
@@ -101,20 +103,50 @@ fn verifier(value: &str) -> [u8; 32] {
 fn matches_token(value: &Value, expected: &[u8; 32]) -> bool {
     value
         .as_str()
-        .is_some_and(|value| value.len() == 32 && bool::from(verifier(value).ct_eq(expected)))
+        .is_some_and(|value| value.len() == 64 && bool::from(verifier(value).ct_eq(expected)))
 }
 
-fn listen_ipv6() -> io::Result<TcpListener> {
+fn listen_ipv6(port: u16) -> io::Result<TcpListener> {
     let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_only_v6(false)?;
-    socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 8787)).into())?;
+    socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
     socket.listen(64)?;
     Ok(socket.into())
 }
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    if let Some(flag) = std::env::args().nth(1) {
+        if flag == "--loopback" {
+            return serve();
+        }
+        if flag == "--udp-owner" {
+            let mut args = std::env::args().skip(2);
+            if let Some(pid) = network::owner(
+                args.next().ok_or("port")?.parse()?,
+                args.next().ok_or("local")?.parse()?,
+            ) {
+                println!("{pid}");
+            }
+        }
+        return Ok(());
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let listener = listen_ipv6().or_else(|_| TcpListener::bind("0.0.0.0:8787"))?;
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let bind = |port| listen_ipv6(port).or_else(|_| TcpListener::bind(("0.0.0.0", port)));
+    let listener = if std::env::args().nth(1).as_deref() == Some("--loopback") {
+        TcpListener::bind(("127.0.0.1", 0))?
+    } else {
+        bind(8787).or_else(|_| bind(0))?
+    };
+    let bound = listener.local_addr()?;
+    #[cfg(windows)]
+    let gateway = network::gateway();
+    #[cfg(not(windows))]
+    let gateway: Option<std::net::Ipv4Addr> = None;
     listener.set_nonblocking(true)?;
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["dstream.local".into()])?;
@@ -128,7 +160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = Handle::new();
     let service = Arc::new(Service {
         code: code.clone(),
-        viewer_verifier: verifier(&viewer_token),
+        viewer_verifier: Mutex::new(verifier(&viewer_token)),
         host_verifier: verifier(&host_token),
         room: Mutex::new(Room::default()),
         attempts: Mutex::new(Attempts::new(Instant::now())),
@@ -150,7 +182,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{}",
         json!({
-            "code": code, "token": viewer_token, "hostToken": host_token, "fingerprint": fingerprint
+            "port": bound.port(), "ipv6": bound.is_ipv6(), "gateway": gateway, "code": code, "token": viewer_token, "hostToken": host_token, "fingerprint": fingerprint
         })
     );
     io::stdout().flush()?;
@@ -196,16 +228,27 @@ async fn handle(mut socket: WebSocket, service: Arc<Service>, ip: IpAddr) {
         Ok(participant) => participant,
         Err(code) => {
             let _ = send(&mut socket, json!({ "type": "error", "code": code })).await;
+            finish(&mut socket).await;
             return;
         }
     };
 
     let mut heartbeat = time::interval(Duration::from_secs(15));
     let mut last_pong = Instant::now();
+    let mut since = Instant::now();
+    let mut received = 0;
     loop {
         tokio::select! {
             inbound = socket.recv() => match inbound {
                 Some(Ok(Message::Text(message))) => {
+                    if matches!(participant, Participant::Viewer(_)) {
+                        if since.elapsed() >= Duration::from_secs(5) {
+                            since = Instant::now();
+                            received = 0;
+                        }
+                        received += 1;
+                        if received > 160 { break; }
+                    }
                     if let Ok(message) = serde_json::from_str::<Value>(&message) {
                         forward(&service, &participant, &message).await;
                     }
@@ -217,7 +260,8 @@ async fn handle(mut socket: WebSocket, service: Arc<Service>, ip: IpAddr) {
             outbound = inbox.recv() => {
                 let Some(message) = outbound else { break };
                 let ended = message["type"] == "ended";
-                if !send(&mut socket, message).await || ended { break; }
+                if !send(&mut socket, message).await { break; }
+                if ended { finish(&mut socket).await; break; }
             }
             _ = heartbeat.tick() => {
                 if last_pong.elapsed() > Duration::from_secs(45) { break; }
@@ -227,6 +271,21 @@ async fn handle(mut socket: WebSocket, service: Arc<Service>, ip: IpAddr) {
         }
     }
     leave(&service, participant).await;
+}
+
+// Complete the close handshake so Windows does not reset a connection with
+// unread data before its final application message reaches the viewer.
+async fn finish(socket: &mut WebSocket) {
+    let _ = time::timeout(Duration::from_millis(700), async {
+        if socket.send(Message::Close(None)).await.is_ok() {
+            while let Some(Ok(frame)) = socket.recv().await {
+                if matches!(frame, Message::Close(_)) {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
 }
 
 async fn send(socket: &mut WebSocket, message: Value) -> bool {
@@ -259,12 +318,13 @@ async fn admit(
         return Ok(Participant::Host);
     }
 
+    let verifier_guard = service.viewer_verifier.lock().await;
     {
         let mut attempts = service.attempts.lock().await;
         if !attempts.allowed(ip, Instant::now()) {
             return Err("limited");
         }
-        let valid_token = matches_token(&first["token"], &service.viewer_verifier);
+        let valid_token = matches_token(&first["token"], &verifier_guard);
         if first["type"] != "join" || first["code"] != service.code || !valid_token {
             attempts.record_failure(ip);
             return Err("invalid");
@@ -312,6 +372,34 @@ async fn forward(service: &Service, participant: &Participant, message: &Value) 
     let Some(kind) = message["type"].as_str() else {
         return;
     };
+    if kind == "kick" && matches!(participant, Participant::Host) {
+        let mut room = service.room.lock().await;
+        if let Some(viewer) = message["peer"]
+            .as_str()
+            .and_then(|id| room.viewers.remove(id))
+        {
+            let _ = viewer.try_send(json!({"type":"ended"}));
+        }
+        return;
+    }
+    if kind == "rotate" && matches!(participant, Participant::Host) {
+        let mut guard = service.viewer_verifier.lock().await;
+        let mut room = service.room.lock().await;
+        let next = token();
+        if let Some(host) = &room.host {
+            if host
+                .try_send(json!({"type":"rotated","token":next}))
+                .is_err()
+            {
+                return;
+            }
+            *guard = verifier(&next);
+            for viewer in room.viewers.drain().map(|(_, v)| v) {
+                let _ = viewer.try_send(json!({"type":"ended"}));
+            }
+        }
+        return;
+    }
     let data = &message["data"];
     let valid = match kind {
         "audio-available" => matches!(participant, Participant::Host) && data.is_boolean(),
@@ -339,7 +427,7 @@ async fn forward(service: &Service, participant: &Participant, message: &Value) 
                 let _ = viewer.try_send(json!({ "type": kind, "data": data }));
             }
         }
-        Participant::Viewer(id) if kind != "offer" => {
+        Participant::Viewer(id) if kind != "offer" && room.viewers.contains_key(id) => {
             if let Some(host) = &room.host {
                 let _ = host.try_send(json!({ "type": kind, "peer": id, "data": data }));
             }

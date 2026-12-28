@@ -30,6 +30,8 @@ jobs:
       - name: Instalar dependências
         run: npm ci
       - name: Gerar instalador e manifesto
+        env:
+          DSTREAM_WORKER_URL: ${{ vars.DSTREAM_WORKER_URL }}
         run: npm run package:win
       - name: Publicar no GitHub Releases
         shell: pwsh

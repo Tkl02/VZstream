@@ -31,6 +31,7 @@ let audioStatus: AudioStatus = "starting";
 let startedAt = 0;
 let viewTimer = 0;
 let playbackTimer = 0;
+let reconnectTimer = 0;
 let stopVideoLayout: (() => void) | undefined;
 let auto = true;
 let qualityBusy = false;
@@ -105,6 +106,7 @@ function cleanup() {
   capture?.stop();
   capture = undefined;
   window.clearInterval(viewTimer);
+  window.clearTimeout(reconnectTimer);
   window.clearTimeout(playbackTimer);
   stopVideoLayout?.();
   stopVideoLayout = undefined;
@@ -123,7 +125,7 @@ function home(message = "") {
       <form id="join-form" class="card-control">
         <div class="join-row">
           <label class="code-field">${hash}<span class="sr-only">Convite</span>
-            <input id="join-code" placeholder="Cole o convite" autocomplete="off" spellcheck="false" maxlength="300" required />
+            <input id="join-code" placeholder="Cole o convite" autocomplete="off" spellcheck="false" maxlength="128" required />
           </label>
           <button class="btn secondary" type="submit">Entrar ${arrow}</button>
         </div>
@@ -132,17 +134,11 @@ function home(message = "") {
     <section class="home-card">
       <div class="card-intro"><div class="glyph">${monitor}</div><div>
         <h2>Iniciar uma transmissão</h2>
-        <p>Escolha um monitor ou janela e envie o código aos seus amigos.</p>
+        <p>Escolha um monitor ou janela e envie o convite aos seus amigos.</p>
       </div></div>
       <div class="card-control">
         <button class="btn primary full" id="start" type="button">Transmitir tela ${arrow}</button>
-        <details class="network-options">
-          <summary>Endereço do convite</summary>
-          <label class="code-field"><span class="sr-only">IP ou IP e porta externa</span>
-            <input id="host-address" placeholder="IP ou IP:porta externa" autocomplete="off" spellcheck="false" maxlength="64" aria-describedby="host-help" />
-          </label>
-          <small id="host-help">Em branco, o DStream detecta o IP público e inclui a rede local no convite.</small>
-        </details>
+        <small>Vídeo e áudio diretamente entre os participantes.</small>
       </div>
     </section>
     <p class="notice" id="home-message" role="status"></p>
@@ -161,7 +157,6 @@ function home(message = "") {
 
 async function start() {
   const generation = ++attempt;
-  const address = el<HTMLInputElement>("host-address").value.trim();
   const button = el<HTMLButtonElement>("start");
   button.disabled = true;
   setText("home-message", "");
@@ -182,7 +177,7 @@ async function start() {
       return;
     }
     capture = session;
-    present(session.stream, selected, address);
+    present(session.stream, selected);
   } catch (error) {
     if (generation === attempt) home(error instanceof Error ? error.message : "A captura falhou.");
   } finally {
@@ -190,7 +185,7 @@ async function start() {
   }
 }
 
-function present(source: MediaStream, selected: CaptureSource, address: string) {
+function present(source: MediaStream, selected: CaptureSource) {
   let invite = "";
   current = initialProfile;
   auto = true;
@@ -199,7 +194,7 @@ function present(source: MediaStream, selected: CaptureSource, address: string) 
     <div class="view-heading">
       <div><h1>Estúdio de transmissão</h1><p>Acompanhe a prévia e ajuste a qualidade durante a live.</p></div>
       <div class="room-code">
-        <div><span>Código da sala</span><strong id="room-code">Aguardando</strong><span id="invite-scope" hidden>Convite da rede local</span></div>
+        <div><span>Código da sala</span><strong id="room-code">Aguardando</strong><span id="invite-scope" hidden>WebRTC · P2P</span></div>
         <button class="btn secondary" id="copy" type="button" disabled>${copy} Copiar convite</button>
       </div>
     </div>
@@ -228,6 +223,10 @@ function present(source: MediaStream, selected: CaptureSource, address: string) 
         <button class="setting quality-trigger" id="switch-source" type="button" aria-haspopup="dialog">
           ${switchCamera}<div><strong>Mudar tela</strong><small>Escolher outro monitor ou janela</small></div>${chevron}
         </button>
+        <details class="access"><summary>Gerenciar acesso</summary>
+          <div id="participants"></div>
+          <button type="button" id="rotate" class="btn secondary full" disabled>Revogar convite e desconectar todos</button>
+        </details>
         <p id="studio-message" class="notice" role="status"></p>
         <div class="settings-bottom">
           <div class="spectators">${users} <span id="people">0 de 10 espectadores</span></div>
@@ -281,12 +280,46 @@ function present(source: MediaStream, selected: CaptureSource, address: string) 
     if (track) track.enabled = (event.currentTarget as HTMLInputElement).checked;
     syncStudioAudio();
   };
-  room = new DirectRoom(source, address, {
-    ready: (code, shareable, localOnly) => {
+  const rotate = el<HTMLButtonElement>("rotate");
+  rotate.onclick = () => {
+    if (!window.confirm("Invalidar o convite e desconectar todos os espectadores?")) return;
+    room?.rotate();
+  };
+  const names = new Map<string, number>();
+  let nextName = 1;
+  room = new DirectRoom(source, "", {
+    invitation: (next, scope, rotated) => {
+      invite = next;
+      setText("invite-scope", scope);
+      if (rotated) setText("studio-message", "Convite anterior revogado. Copie o novo convite.");
+      el<HTMLButtonElement>("copy").disabled = !invite;
+    },
+    warning: (message) => setText("studio-message", message),
+    stats: (id, summary) => {
+      const stat = document.getElementById("stats-" + id);
+      if (stat) stat.textContent = summary;
+    },
+    viewers: ids => {
+      for (const id of names.keys()) if (!ids.includes(id)) names.delete(id);
+      el("participants").replaceChildren(...ids.map(id => {
+        if (!names.has(id)) names.set(id, nextName++);
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = "Desconectar espectador " + names.get(id);
+        button.onclick = () => room?.kick(id);
+        const line = document.createElement("div");
+        const stat = document.createElement("small");
+        stat.id = "stats-" + id;
+        line.append(button, stat);
+        return line;
+      }));
+    },
+    ready: (code, shareable) => {
       invite = shareable ?? "";
       setText("status", "Ao vivo");
       setText("room-code", code);
-      el("invite-scope").hidden = !localOnly;
+      el("invite-scope").hidden = false;
+      rotate.disabled = false;
       el<HTMLButtonElement>("copy").disabled = !invite;
     },
     error: home,
@@ -303,7 +336,7 @@ function present(source: MediaStream, selected: CaptureSource, address: string) 
     const seconds = Math.floor((Date.now() - startedAt) / 1000);
     setText("elapsed", [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
       .map((unit) => String(unit).padStart(2, "0")).join(":"));
-    if (!auto || qualityBusy || Date.now() < nextCheck) return;
+    if (qualityBusy || Date.now() < nextCheck) return;
     nextCheck = Date.now() + 4000;
     const activeRoom = room;
     const estimate = await activeRoom?.availableBitrate();
@@ -509,37 +542,52 @@ function watch(invite: string) {
   video.onresize = () => {
     if (video.videoWidth) setText("incoming", `${video.videoWidth} × ${video.videoHeight}`);
   };
-  room = new DirectRoom(null, invite, {
-    ready: (joined) => {
-      setText("watch-code", joined);
-      setText("waiting-message", "Sala encontrada. Estabelecendo a conexão direta…");
-    },
-    connected: () => {
-      if (video.videoWidth > 0) return;
-      setText("status", "Aguardando vídeo");
-      setText("waiting-message", "Conexão direta estabelecida. Aguardando a primeira imagem…");
-      window.clearTimeout(playbackTimer);
-      playbackTimer = window.setTimeout(() => {
-        if (video.videoWidth === 0) home("A conexão direta foi estabelecida, mas nenhuma imagem chegou. Tente entrar novamente.");
-      }, 12000);
-    },
-    error: home,
-    audioAvailable: viewerAudio.setAvailable,
-    stream: (source) => {
-      if (video.srcObject !== source) video.srcObject = source;
-      viewerAudio.sync();
-      void video.play().catch(() => {
-        if (!video.isConnected) return;
-        video.muted = true;
+  let retries = 0;
+  const connect = () => {
+    room = new DirectRoom(null, invite, {
+      warning: message => setText("player-message", message),
+      ready: (joined) => {
+        setText("watch-code", joined);
+        setText("waiting-message", "Sala encontrada. Estabelecendo a conexão direta…");
+      },
+      connected: () => {
+        setText("player-message", "");
+        if (video.videoWidth > 0) return;
+        setText("status", "Aguardando vídeo");
+        setText("waiting-message", "Conexão direta estabelecida. Aguardando a primeira imagem…");
+        window.clearTimeout(playbackTimer);
+        playbackTimer = window.setTimeout(() => {
+          if (video.videoWidth === 0) home("A conexão direta foi estabelecida, mas nenhuma imagem chegou. Tente entrar novamente.");
+        }, 12000);
+      },
+      error: (message, retryable) => {
+        if (!retryable || retries >= 2) return home(message);
+        window.clearTimeout(playbackTimer);
+        full.disabled = true;
+        video.srcObject = null;
+        el("waiting").hidden = false;
+        setText("status", "Reconectando");
+        setText("waiting-message", "Recuperando a conexão com a sala…");
+        reconnectTimer = window.setTimeout(connect, ++retries * 1000);
+      },
+      audioAvailable: viewerAudio.setAvailable,
+      stream: (source) => {
+        if (video.srcObject !== source) video.srcObject = source;
         viewerAudio.sync();
         void video.play().catch(() => {
           if (!video.isConnected) return;
-          video.controls = true;
-          el("waiting").hidden = true;
+          video.muted = true;
+          viewerAudio.sync();
+          void video.play().catch(() => {
+            if (!video.isConnected) return;
+            video.controls = true;
+            el("waiting").hidden = true;
+          });
         });
-      });
-    },
-  });
+      },
+    });
+  };
+  connect();
 }
 
 function bindViewerAudio(video: HTMLVideoElement) {

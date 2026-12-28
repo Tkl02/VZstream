@@ -28,3 +28,7 @@ Thumbs.db
 Desktop.ini
 /.agents/
 /.codex/
+
+# Wrangler local
+.wrangler/
+.dev.vars*

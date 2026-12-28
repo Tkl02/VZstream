@@ -4,46 +4,49 @@ const { networkInterfaces } = require("node:os");
 const tls = require("node:tls");
 const WebSocket = require("ws");
 
-const PREFIX = "DSTREAM1.";
+const PREFIX = "DSTREAM2.";
 const SIGNAL_PORT = 8787;
 const MAX_MESSAGE = 64 * 1024;
-const PUBLIC_IP_URL = "https://api64.ipify.org";
+const MAX_INVITE = 768;
 
 function normalizeAddress(value) {
   if (typeof value !== "string" || value.includes("%")) return;
   const family = isIP(value);
   if (family === 4) {
     const first = Number(value.split(".")[0]);
-    if (first > 0 && first < 224) return value;
+    if (first > 0 && first < 224 && first !== 127 && !value.startsWith("169.254.") && !value.endsWith(".255")) return value;
   }
   if (family === 6) {
     const address = new URL("https://[" + value + "]/").hostname.slice(1, -1);
-    if (address !== "::" && !address.startsWith("ff") && !address.startsWith("::ffff:")) return address;
+    if (/^(?:[23][0-9a-f]{3}|f[cd][0-9a-f]{2}):/.test(address)) return address;
   }
 }
 
-function defaultAddress() {
-  const entries = Object.values(networkInterfaces()).flat().filter(Boolean);
-  const available = entries.filter(entry => !entry.internal && !/^(169\.254\.|fe[89ab])/i.test(entry.address));
-  return available.find(entry => entry.family === "IPv4")?.address
-    ?? available.find(entry => entry.family === "IPv6")?.address
-    ?? "127.0.0.1";
+function directRoutes(port, ipv6, interfaces = networkInterfaces()) {
+  const routes = [];
+  for (const entry of Object.values(interfaces).flat()) {
+    if (!entry || entry.internal || (!ipv6 && entry.family === "IPv6")) continue;
+    const address = normalizeAddress(entry.address);
+    if (address && !routes.some(r => r.address === address)) routes.push({address, port});
+  }
+  // Reserve space for a gateway lease and avoid crowding out IPv4 with temporary IPv6 addresses.
+  return [4, 6].flatMap(family => routes.filter(r => isIP(r.address) === family)
+    .sort((a,b) => Number(isPublic(b.address)) - Number(isPublic(a.address))).slice(0, 3));
 }
 
 function advertisedEndpoint(value) {
-  if (value === "") return { address: defaultAddress(), port: SIGNAL_PORT };
   const literal = normalizeAddress(value);
   if (literal) return { address: literal, port: SIGNAL_PORT };
   const match = /^(?:\[([^\]]+)\]|([^:]+)):(\d{1,5})$/.exec(value);
   const address = match && normalizeAddress(match[1] ?? match[2]);
   const port = match && Number(match[3]);
-  if (!address || !port || port > 65535) {
+  if (!address || !port || port < 1024 || port > 65535) {
     throw new Error("Use um IP válido. Para informar a porta externa, use IP:porta ou [IPv6]:porta.");
   }
   return { address, port };
 }
 
-function usesStun(address) {
+function isPublic(address) {
   if (isIP(address) === 6) return /^(2|3)/.test(address);
   const [first, second] = address.split(".").map(Number);
   return !(first === 10 || first === 127 || (first === 172 && second >= 16 && second <= 31)
@@ -51,58 +54,37 @@ function usesStun(address) {
     || (first === 100 && second >= 64 && second <= 127));
 }
 
-async function discoverPublicAddress(signal) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
-  try {
-    const response = await fetch(PUBLIC_IP_URL, {
-      signal: deadline, redirect: "error", cache: "no-store",
-    });
-    if (!response.ok) {
-      await response.body?.cancel();
-      return;
-    }
-    if (!response.body) return;
-    let text = "";
-    for await (const chunk of response.body) {
-      text += Buffer.from(chunk).toString("latin1");
-      if (text.length > 64) return;
-    }
-    const address = normalizeAddress(text.trim());
-    return address && usesStun(address) ? address : undefined;
-  } catch {
-    // A failed lookup must still let the host share a LAN invite.
-    return undefined;
-  }
-}
-
-function encodeInvite({ address, port, code, token, fingerprint, localAddress }) {
-  const parts = [address, port, code, token, fingerprint];
-  if (localAddress) parts.push(localAddress);
-  return PREFIX + Buffer.from(JSON.stringify(parts)).toString("base64url");
+function encodeInvite({ routes, code, token, fingerprint }) {
+  const parts = [routes.map(r => [r.address, r.port]), code, token, fingerprint];
+  const invite = PREFIX + Buffer.from(JSON.stringify(parts)).toString("base64url");
+  parseInvite(invite);
+  return invite;
 }
 
 function parseInvite(invite) {
-  try {
-    if (invite.length > 300 || !invite.startsWith(PREFIX)) throw new Error();
-    const encoded = invite.slice(PREFIX.length);
-    if (!/^[A-Za-z0-9_-]+$/.test(encoded)) throw new Error();
-    const bytes = Buffer.from(encoded, "base64url");
-    if (bytes.toString("base64url") !== encoded) throw new Error();
-    const parts = JSON.parse(bytes.toString("utf8"));
-    if (!Array.isArray(parts) || (parts.length !== 5 && parts.length !== 6)) throw new Error();
-    const [ip, port, code, token, fingerprint, localIp] = parts;
-    const address = normalizeAddress(ip);
-    const localAddress = normalizeAddress(localIp);
-    if (parts.length === 6 && (!localAddress || localAddress === address)) throw new Error();
-    if (!address || !Number.isInteger(port) || port < 1 || port > 65535
-        || typeof code !== "string" || !/^[A-Za-z0-9]{8}$/.test(code)
-        || typeof token !== "string" || !/^[0-9a-f]{32}$/.test(token)
-        || typeof fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(fingerprint)) throw new Error();
-    return localAddress ? { address, port, code, token, fingerprint, localAddress }
-      : { address, port, code, token, fingerprint };
-  } catch {
-    throw new Error("Convite inválido. Peça a quem transmite para copiar o convite completo.");
-  }
+  const invalid = () => { throw new Error("Convite inválido. Use a mesma versão do DStream e copie o convite completo."); };
+  if (typeof invite !== "string" || invite.length > MAX_INVITE || !invite.startsWith(PREFIX)) invalid();
+  const encoded = invite.slice(PREFIX.length);
+  const bytes = Buffer.from(encoded, "base64url");
+  if (bytes.toString("base64url") !== encoded) invalid();
+  let parts;
+  try { parts = JSON.parse(bytes.toString("utf8")); } catch { invalid(); }
+  if (!Array.isArray(parts) || parts.length !== 4) invalid();
+  const [list, code, token, fingerprint] = parts;
+  if (!Array.isArray(list) || !list.length || list.length > 7
+      || typeof code !== "string" || !/^[A-Za-z0-9]{8}$/.test(code)
+      || ![token, fingerprint].every(v => typeof v === "string" && /^[0-9a-f]{64}$/.test(v))) invalid();
+  const seen = new Set();
+  const routes = list.map(pair => {
+    if (!Array.isArray(pair) || pair.length !== 2) invalid();
+    const address = normalizeAddress(pair[0]);
+    const port = pair[1];
+    const key = address + "/" + port;
+    if (!address || !Number.isInteger(port) || port < 1024 || port > 65535 || seen.has(key)) invalid();
+    seen.add(key);
+    return { address, port };
+  });
+  return { routes, code, token, fingerprint };
 }
 
 function openPinnedWebSocket({ address, port, fingerprint }, signal) {
@@ -138,5 +120,5 @@ function openPinnedWebSocket({ address, port, fingerprint }, signal) {
 }
 
 module.exports = {
-  SIGNAL_PORT, MAX_MESSAGE, advertisedEndpoint, discoverPublicAddress, usesStun, encodeInvite, parseInvite, openPinnedWebSocket,
+  SIGNAL_PORT, MAX_MESSAGE, advertisedEndpoint, MAX_INVITE, directRoutes, isPublic, normalizeAddress, encodeInvite, parseInvite, openPinnedWebSocket,
 };
