@@ -13,7 +13,7 @@ test("somente o domínio configurado pode receber a sinalização", () => {
   for (const url of ["","http://a.b.workers.dev","https://a.b.workers.dev@evil.org","https://a.b.workers.dev/path"]) {
     assert.throws(()=>endpoint(url));
   }
-  for (const input of ["DSTREAM2.123","https://example.org","DSTREAM3."+"!".repeat(86)]) {
+  for (const input of ["DSTREAM2.123","https://example.org","DSTREAM3."+"A".repeat(86),"DSTREAM4."+"!".repeat(86)]) {
     assert.throws(()=>parseInvite(input));
   }
 });
@@ -68,7 +68,7 @@ test("sala real no workerd, negociação, expulsão, revogação e encerramento"
   const {invite} = await host.next("setup");
   const guest = client(t,invite);
   const {peer} = await host.next("viewer");
-  const data = {type:"offer",sdp:"v=0\r\n"};
+  const data = {type:"offer",sdp:"v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"};
   host.send({type:"offer",peer,data});
   assert.deepEqual((await guest.next("offer")).data,data);
   guest.send({type:"answer",data:{...data,type:"answer"}});
@@ -103,10 +103,10 @@ test("máximo de dez espectadores por sala",async t=>{
   assert.match((await client(t,invite).next("failed")).reason,/limite/);
 });
 
-test("Electron transmite vídeo por UDP com a sinalização do Worker",async()=>{
+test("Electron mantém vídeo, áudio e controle P2P após queda da sinalização",async()=>{
   const {stdout} = await promisify(execFile)(require("electron"),[
     path.resolve(__dirname,"webrtc.cjs"),"--worker-port="+new URL(url).port
   ],{timeout:32000,windowsHide:true});
-  assert.match(stdout,/WebRTC OK.*"udp":true/);
+  assert.match(stdout,/WebRTC OK.*"udp":true,"offline":true,"audioStates":\[false,true,false\],"kicked":true/);
   console.log(stdout.trim());
 });

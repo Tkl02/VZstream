@@ -20,11 +20,11 @@ function verify(url) {
       host = connect(url,true,"",data=>{
         if (data.type === "setup") {
           viewer = connect(url,false,data.invite,raw=>{
-            if (typeof raw === "string" && JSON.parse(raw).type === "audio-available") finish();
+            if (typeof raw === "string" && JSON.parse(raw).type === "probe") finish();
           },finish);
         } else if (typeof data === "string") {
           const {type,peer} = JSON.parse(data);
-          if (type === "viewer") host.post(JSON.stringify({type:"audio-available",peer,data:false}));
+          if (type === "viewer") host.post(JSON.stringify({type:"probe",peer}));
         }
       },finish);
     } catch (error) { finish(error.message); }

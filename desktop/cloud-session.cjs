@@ -1,9 +1,9 @@
 const { createHash, randomBytes, createCipheriv, createDecipheriv, hkdfSync } = require("node:crypto");
 const WebSocket = require("ws");
 
-const prefix = "DSTREAM3.";
+const prefix = "DSTREAM4.";
 const id = v => typeof v === "string" && /^[a-f0-9]{32}$/.test(v);
-const proof = key => createHash("sha256").update("DStream/3/access").update(key).digest("hex");
+const proof = key => createHash("sha256").update("DStream/4/access").update(key).digest("hex");
 const errors = {
   403: "O convite expirou ou a transmissão foi encerrada.",
   409: "Sala ocupada ou limite de 10 espectadores atingido.",
@@ -18,7 +18,7 @@ function parseInvite(value) {
       return {room:bytes.toString("hex",0,16), epoch:bytes.toString("hex",16,32), secret:bytes.subarray(32)};
     }
   }
-  throw Error("Use o convite DSTREAM3 completo e a mesma versão do app.");
+  throw Error("Use o convite DSTREAM4 completo e a mesma versão do app.");
 }
 
 function endpoint(value) {
@@ -32,7 +32,7 @@ function endpoint(value) {
 // the two clients. New room epochs and peer IDs isolate replays between sessions.
 function channel(secret, epoch, peer, owner) {
   const derive = direction => hkdfSync("sha256", secret, Buffer.from(epoch,"hex"),
-    "DStream/3/" + peer + "/" + direction, 32);
+    "DStream/4/" + peer + "/" + direction, 32);
   const outgoing = derive(owner ? "host" : "viewer");
   const incoming = derive(owner ? "viewer" : "host");
   let sent = 0, received = 0;
@@ -59,11 +59,17 @@ function channel(secret, epoch, peer, owner) {
 
 function allowed(message, fromHost) {
   const {type,data} = message;
-  if (type === "audio-available") return fromHost && typeof data === "boolean";
+  if (type === "full" || type === "probe") return fromHost && data === undefined;
   if (type === "ice") return typeof data?.candidate === "string" && data.candidate.length <= 2048 &&
     /^candidate:\S+\s+\d+\s+udp\s+\d+\s+\S+\s+\d+\s+typ\s+(host|srflx|prflx)(?:\s|$)/i.test(data.candidate);
   return type === (fromHost ? "offer" : "answer") && data?.type === type && typeof data.sdp === "string"
-    && data.sdp.length < 62000 && !/^m=application\b/im.test(data.sdp);
+    && data.sdp.length < 62000 && validControlSection(data.sdp);
+}
+
+// Only the WebRTC SCTP transport used by our negotiated DataChannel.
+function validControlSection(sdp) {
+  const sections = sdp.split(/\r?\n/).filter(line=>/^m=application\b/i.test(line));
+  return sections.length === 1 && /^m=application \d{1,5} UDP\/DTLS\/SCTP webrtc-datachannel$/.test(sections[0]);
 }
 
 function connect(url, owner, value, emit, failure) {
@@ -146,6 +152,7 @@ function connect(url, owner, value, emit, failure) {
         link.authenticated = true;
         emit(JSON.stringify({type:"viewer",peer}));
       } else if (link.authenticated && allowed(message,!owner)) {
+        if (message.type === "full") return fail("A sala atingiu o limite de 10 espectadores.");
         emit(JSON.stringify({type:message.type, data:message.data, peer:owner ? peer : undefined}));
       } else throw Error();
     } catch {

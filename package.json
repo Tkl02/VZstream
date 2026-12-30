@@ -1,6 +1,6 @@
 {
   "name": "dstream",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Compartilhamento direto de tela para Windows 11",
   "author": "DStream",
   "private": true,
@@ -11,6 +11,7 @@
     "dev:web": "vite",
     "start": "electron .",
     "test:ice-missing": "electron tests/webrtc.cjs --missing",
+    "test:ice-recovery": "electron tests/webrtc.cjs --stalled && electron tests/webrtc.cjs --disconnect",
     "test:ice-retry": "electron tests/webrtc.cjs --retry",
     "test:player": "npm run build:ui && electron tests/player.cjs",
     "test:webrtc": "electron tests/webrtc.cjs",

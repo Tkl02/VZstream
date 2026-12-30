@@ -11,12 +11,12 @@ function registerSignalingHandler(window, appPage, isBroadcasting) {
         event.senderFrame.url !== appPage) throw Error("Origem de sinalização inválida.");
   }
 
-  function stop(state, message, retryable = false) {
+  function stop(state, message, retryable = false, fatal = false) {
     if (!state || state !== active) return;
     active = undefined;
     clearInterval(state.timer);
     state.link?.close();
-    if (message) state.port.postMessage({type:"failure",message,retryable});
+    if (message) state.port.postMessage({type:"failure",message,retryable,fatal});
     state.port.close();
   }
 
@@ -38,7 +38,7 @@ function registerSignalingHandler(window, appPage, isBroadcasting) {
         if (state === active) port1.postMessage(data);
       }, (reason,retry) => stop(state, reason, retry));
       if (owner) state.timer = setInterval(()=>{
-        if (!isBroadcasting()) stop(state, "A captura foi encerrada.");
+        if (!isBroadcasting()) stop(state, "A captura foi encerrada.", false, true);
       },1000);
       port1.on("close", () => stop(state));
       port1.on("message", ({data}) => {

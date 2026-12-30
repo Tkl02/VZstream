@@ -210,6 +210,7 @@ function present(source: MediaStream, selected: CaptureSource) {
         </button>
         <details class="access"><summary>Gerenciar acesso</summary>
           <div id="participants"></div>
+          <button type="button" id="admissions" class="btn secondary full" disabled>Fechar novas entradas</button>
           <button type="button" id="rotate" class="btn secondary full" disabled>Revogar convite e desconectar todos</button>
         </details>
         <p id="studio-message" class="notice" role="status"></p>
@@ -252,6 +253,8 @@ function present(source: MediaStream, selected: CaptureSource) {
     if (track) track.enabled = (event.currentTarget as HTMLInputElement).checked;
     syncStudioAudio();
   };
+  const admissions = el<HTMLButtonElement>("admissions");
+  admissions.onclick = () => room?.setAdmissions(!invite);
   const rotate = el<HTMLButtonElement>("rotate");
   rotate.onclick = () => {
     if (!window.confirm("Invalidar o convite e desconectar todos os espectadores?")) return;
@@ -260,10 +263,17 @@ function present(source: MediaStream, selected: CaptureSource) {
   const names = new Map<string, number>();
   let nextName = 1;
   room = new DirectRoom(source, "", {
-    invitation: (next, scope, rotated) => {
+    invitation: (state, next = "", rotated) => {
+      const labels = {open:"WebRTC · P2P", opening:"Abrindo entradas…", closed:"Entradas fechadas", offline:"Entradas indisponíveis"};
       invite = next;
-      setText("invite-scope", scope);
-      if (rotated) setText("studio-message", "Convite anterior revogado. Copie o novo convite.");
+      setText("invite-scope", labels[state]);
+      admissions.textContent = next ? "Fechar novas entradas" : "Reabrir entradas";
+      admissions.disabled = state === "opening";
+      if (!next) {
+        setText("room-code", "—");
+        setText("studio-message", "O convite anterior expirou. As entradas estão fechadas.");
+      }
+      if (rotated) setText("studio-message", "Entradas reabertas. Compartilhe o novo convite.");
       el<HTMLButtonElement>("copy").disabled = !invite;
     },
     warning: (message) => setText("studio-message", message),
@@ -291,7 +301,7 @@ function present(source: MediaStream, selected: CaptureSource) {
       setText("status", "Ao vivo");
       setText("room-code", code);
       el("invite-scope").hidden = false;
-      rotate.disabled = false;
+      rotate.disabled = admissions.disabled = false;
       el<HTMLButtonElement>("copy").disabled = !invite;
     },
     error: home,
@@ -421,7 +431,7 @@ function watch(invite: string) {
     window.clearTimeout(playbackTimer);
     el("waiting").hidden = true;
     full.disabled = false;
-    setText("status", "Conectado");
+    setText("status", "Conectado · P2P");
   };
   const showSize = (fps?: number) => {
     if (!video.videoWidth) return;
@@ -439,6 +449,7 @@ function watch(invite: string) {
     lastPlayback = sample;
   }, 2000);
   let retries = 0;
+  let connectedAt = 0;
   const connect = () => {
     room = new DirectRoom(null, invite, {
       warning: message => setText("player-message", message),
@@ -447,6 +458,7 @@ function watch(invite: string) {
         setText("waiting-message", "Sala encontrada. Estabelecendo a conexão direta…");
       },
       connected: () => {
+        connectedAt = performance.now();
         setText("player-message", "");
         if (video.videoWidth > 0) return;
         setText("status", "Aguardando vídeo");
@@ -457,10 +469,14 @@ function watch(invite: string) {
         }, 12000);
       },
       error: (message, retryable) => {
-        if (!retryable || retries >= 2) return home(message);
+        if (connectedAt && performance.now() - connectedAt >= 30000) retries = 0;
+        connectedAt = 0;
+        if (!retryable || retries >= (retryable === "direct" ? 1 : 2)) return home(message);
         window.clearTimeout(playbackTimer);
         full.disabled = true;
         video.srcObject = null;
+        setText("incoming", "");
+        setText("player-message", "");
         el("waiting").hidden = false;
         setText("status", "Reconectando");
         setText("waiting-message", "Recuperando a conexão com a sala…");
